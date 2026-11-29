@@ -319,6 +319,10 @@ account_pace_delay: dict[int, float] = {}
 # Per-account structured rate limit history & active timers:
 # acc_id -> {bucket: {"bucket": str, "label": str, "reason": str, "detail": str, "total_seconds": int, "started_ts": float, "until_ts": float, "sticky": bool}}
 account_rate_limits: dict[int, dict[str, dict]] = {}
+# Per-account health/restriction diagnostics & cached live probe snapshots
+# acc_id -> {issue_key: {"key", "severity", "label", "reason", "detail", "ts"}}
+account_health_issues: dict[int, dict[str, dict]] = {}
+account_health_cache: dict[int, dict] = {}
 
 _TELETHON_FLOOD_BUCKETS = {
     functions.messages.CheckChatInviteRequest.CONSTRUCTOR_ID: (
@@ -461,14 +465,334 @@ def get_account_rate_limit_entries(acc_id: int | None) -> tuple[list[dict], list
     expired.sort(key=lambda x: x["started_ts"], reverse=True)
     return active, expired[:5]
 
-def build_rate_limit_text_and_buttons(prof_key: str) -> tuple[str, list]:
+_HEALTH_ERROR_RULES = [
+    (
+        ("ChannelsAdminPublicTooMuchError",),
+        ("CHANNELS_ADMIN_PUBLIC_TOO_MUCH",),
+        "public_admin_limit",
+        "warning",
+        "পাবলিক গ্রুপ/চ্যানেল খোলায় রেস্ট্রিকশন (সীমা পূর্ণ)",
+        "এই অ্যাকাউন্টে সর্বোচ্চ সংখ্যক পাবলিক @username গ্রুপ/চ্যানেল হয়ে গেছে; পুরনো পাবলিক ইউজারনেম না সরালে নতুন পাবলিক গ্রুপ খোলা যাবে না।",
+    ),
+    (
+        ("ChannelsTooMuchError", "UserChannelsTooMuchError"),
+        ("CHANNELS_TOO_MUCH", "USER_CHANNELS_TOO_MUCH"),
+        "channels_limit",
+        "critical",
+        "গ্রুপ/চ্যানেল জয়েন ও খোলার সীমা (৫০০/১০০০)",
+        "একটি অ্যাকাউন্ট থেকে সর্বোচ্চ সংখ্যক গ্রুপ/চ্যানেলে যুক্ত হয়ে গেছেন — পুরনো গ্রুপ লিভ না করলে নতুন গ্রুপে জয়েন বা খোলা যাবে না।",
+    ),
+    (
+        ("PeerFloodError",),
+        ("PEER_FLOOD",),
+        "peer_flood",
+        "critical",
+        "স্প্যাম / PeerFlood রেস্ট্রিকশন",
+        "দ্রুত বেশি মেসেজ, ফরোয়ার্ড বা গ্রুপ অ্যাকশনের কারণে টেলিগ্রাম সাময়িক স্প্যাম-সীমা দিয়েছে (নিচে @SpamBot চেক করুন)।",
+    ),
+    (
+        ("UserRestrictedError", "ChatRestrictedError"),
+        ("USER_RESTRICTED", "CHAT_RESTRICTED"),
+        "user_restricted",
+        "critical",
+        "টেলিগ্রাম অ্যাকাউন্ট রেস্ট্রিক্টেড",
+        "অ্যাকাউন্টটিতে টেলিগ্রাম থেকে রেস্ট্রিকশন দেওয়া হয়েছে — নতুন গ্রুপ খোলা বা ফরোয়ার্ডে সমস্যা হতে পারে।",
+    ),
+    (
+        ("UserDeactivatedBanError", "UserDeactivatedError"),
+        ("USER_DEACTIVATED", "USER_DEACTIVATED_BAN"),
+        "account_banned",
+        "critical",
+        "অ্যাকাউন্ট ব্যান বা নিষ্ক্রিয়",
+        "টেলিগ্রাম অ্যাকাউন্টটি ডিঅ্যাক্টিভেট বা ব্যানড অবস্থায় আছে।",
+    ),
+    (
+        ("AuthKeyDuplicatedError", "AuthKeyUnregisteredError"),
+        ("AUTH_KEY_DUPLICATED", "AUTH_KEY_UNREGISTERED"),
+        "session_invalid",
+        "critical",
+        "সেশন বিচ্ছিন্ন / ডুপ্লিকেট",
+        "অ্যাকাউন্টের সেশন বিচ্ছিন্ন হয়েছে — আবার QR কোড দিয়ে কানেক্ট করুন।",
+    ),
+    (
+        ("UserBannedInChannelError",),
+        ("USER_BANNED_IN_CHANNEL",),
+        "channel_banned",
+        "warning",
+        "নির্দিষ্ট গ্রুপ/চ্যানেলে ব্যান",
+        "এক বা একাধিক গ্রুপ/চ্যানেলে এই অ্যাকাউন্টটি ব্যান করা হয়েছে।",
+    ),
+]
+
+def record_account_health_issue(
+    acc_id: int | None,
+    issue_key: str,
+    label: str,
+    reason: str,
+    severity: str = "warning",
+    detail: str = "",
+):
+    key = acc_id if acc_id is not None else 0
+    account_health_issues.setdefault(key, {})[issue_key] = {
+        "key": issue_key,
+        "severity": severity,
+        "label": label,
+        "reason": reason,
+        "detail": str(detail or "")[:80],
+        "ts": time.time(),
+    }
+
+def clear_account_health_issue(acc_id: int | None, issue_key: str):
+    key = acc_id if acc_id is not None else 0
+    if key in account_health_issues:
+        account_health_issues[key].pop(issue_key, None)
+
+def get_account_health_issues(acc_id: int | None, max_age_s: int = 86400) -> list[dict]:
+    key = acc_id if acc_id is not None else 0
+    now_ts = time.time()
+    items = [
+        dict(v)
+        for v in account_health_issues.get(key, {}).values()
+        if (now_ts - v.get("ts", 0)) <= max_age_s
+    ]
+    items.sort(key=lambda x: (0 if x.get("severity") == "critical" else 1, -x.get("ts", 0)))
+    return items
+
+def classify_and_record_account_error(acc_id: int | None, exc: Exception, detail: str = "") -> str | None:
+    err_name = type(exc).__name__
+    err_upper = str(exc).upper()
+    for err_names, tokens, issue_key, severity, label, reason in _HEALTH_ERROR_RULES:
+        matched = any(isinstance(exc, getattr(tl_errors, en, ())) for en in err_names)
+        if not matched and (err_name in err_names or any(tok in err_upper for tok in tokens)):
+            matched = True
+        if matched:
+            record_account_health_issue(acc_id, issue_key, label, reason, severity=severity, detail=detail)
+            return issue_key
+    return None
+
+def summarize_spambot_reply(reply_text: str) -> tuple[str, str]:
+    raw = re.sub(r"\s+", " ", (reply_text or "").strip())
+    low = raw.lower()
+    if not raw:
+        return "unknown", "⚪ @SpamBot থেকে কোনো উত্তর পাওয়া যায়নি।"
+    if any(ok_tok in low for ok_tok in ("good news", "no limits", "free as a bird", "not limited")):
+        return "ok", "🟢 @SpamBot: সম্পূর্ণ সুস্থ ও ফ্রি! কোনো স্প্যাম বা গ্রুপ খোলায় রেস্ট্রিকশন নেই।"
+    if any(bad_tok in low for bad_tok in ("limited", "harsh response", "spam", "sorry", "ban", "restrict", "block")):
+        until_m = re.search(r"until\s+([A-Za-z0-9,:+\-\s]{4,40})", raw, flags=re.I)
+        until_hint = f"\n• <b>সীমা থাকবে:</b> <code>{h(until_m.group(1).strip(' .,'))}</code>" if until_m else ""
+        snippet = h(raw[:260] + ("..." if len(raw) > 260 else ""))
+        return "limited", f"🔴 @SpamBot রেস্ট্রিকশন সনাক্ত হয়েছে!{until_hint}\n• <b>বার্তা:</b> <i>{snippet}</i>"
+    snippet = h(raw[:260] + ("..." if len(raw) > 260 else ""))
+    return "info", f"ℹ️ @SpamBot: <i>{snippet}</i>"
+
+async def inspect_account_health(acc_id: int | None, force_refresh: bool = False) -> dict:
+    """Safely inspects Telegram account health, public group-opening limits, join capacity & recent errors."""
+    cached = dict(account_health_cache.get(acc_id, {})) if acc_id else {}
+    now_ts = time.time()
+    joined_list = dialog_caches.get(acc_id, {}).get("list") if acc_id else None
+    joined_cnt = len(joined_list) if isinstance(joined_list, list) else None
+
+    if not acc_id:
+        return {"status": "no_account", "connected": False, "joined_count": None, "max_channels": 500, "issues": []}
+
+    uc = user_clients.get(acc_id)
+    if uc is None:
+        return {
+            **cached,
+            "status": "offline",
+            "connected": False,
+            "joined_count": joined_cnt,
+            "max_channels": 1000 if cached.get("me_premium") else 500,
+            "issues": get_account_health_issues(acc_id),
+        }
+
+    if not force_refresh and cached and (now_ts - cached.get("checked_ts", 0)) < 20:
+        cached["joined_count"] = joined_cnt if joined_cnt is not None else cached.get("joined_count")
+        cached["issues"] = get_account_health_issues(acc_id)
+        return cached
+
+    info = {
+        "status": "ok",
+        "checked_ts": now_ts,
+        "connected": False,
+        "me_restricted": False,
+        "me_deleted": False,
+        "me_scam": False,
+        "me_fake": False,
+        "me_premium": bool(cached.get("me_premium", False)),
+        "restriction_reasons": [],
+        "public_channels_count": cached.get("public_channels_count"),
+        "public_limit_reached": False,
+        "public_limit_error": "",
+        "joined_count": joined_cnt,
+        "max_channels": 500,
+        "spambot_summary": cached.get("spambot_summary", ""),
+        "spambot_status": cached.get("spambot_status", ""),
+        "spambot_checked_ts": cached.get("spambot_checked_ts", 0.0),
+    }
+
+    try:
+        info["connected"] = bool(uc.is_connected()) if hasattr(uc, "is_connected") else True
+    except Exception:
+        info["connected"] = True
+
+    if not info["connected"]:
+        info["status"] = "offline"
+        info["issues"] = get_account_health_issues(acc_id)
+        account_health_cache[acc_id] = dict(info)
+        return info
+
+    # 1. Inspect official Telegram User flags (restricted / scam / fake / deleted / premium)
+    try:
+        me = await uc.get_me()
+        if me:
+            info["me_restricted"] = bool(getattr(me, "restricted", False))
+            info["me_deleted"] = bool(getattr(me, "deleted", False))
+            info["me_scam"] = bool(getattr(me, "scam", False))
+            info["me_fake"] = bool(getattr(me, "fake", False))
+            info["me_premium"] = bool(getattr(me, "premium", False))
+            info["max_channels"] = 1000 if info["me_premium"] else 500
+            reasons = []
+            for rr in (getattr(me, "restriction_reason", None) or []):
+                plat = getattr(rr, "platform", "") or ""
+                rsn = getattr(rr, "reason", "") or ""
+                txt_r = getattr(rr, "text", "") or ""
+                reasons.append(f"{plat}/{rsn}: {txt_r}".strip(" /: "))
+            info["restriction_reasons"] = reasons
+            if info["me_restricted"]:
+                record_account_health_issue(
+                    acc_id, "user_restricted", "টেলিগ্রাম অ্যাকাউন্ট রেস্ট্রিক্টেড (Profile Flag)",
+                    "; ".join(reasons) if reasons else "টেলিগ্রাম প্রোফাইলে restricted ফ্ল্যাগ চালু আছে।",
+                    severity="critical",
+                )
+            else:
+                clear_account_health_issue(acc_id, "user_restricted")
+    except Exception as me_err:
+        classify_and_record_account_error(acc_id, me_err, detail="get_me")
+
+    # 2. Live check for opening public groups/channels (@username creation capacity)
+    try:
+        pub_res = await uc(functions.channels.GetAdminedPublicChannelsRequest(check_limit=True))
+        pub_chats = getattr(pub_res, "chats", None) or []
+        info["public_channels_count"] = len(pub_chats)
+        info["public_limit_reached"] = False
+        clear_account_health_issue(acc_id, "public_admin_limit")
+    except FloodWaitError as fl:
+        record_account_rate_limit(
+            acc_id, "public_check", fl.seconds, "পাবলিক গ্রুপ-লিমিট চেক",
+            "ঘনঘন অ্যাকাউন্ট চেক করায় সাময়িক বিরতি দিয়েছে",
+        )
+    except Exception as pub_err:
+        ikey = classify_and_record_account_error(acc_id, pub_err, detail="পাবলিক গ্রুপ খোলা চেক")
+        if ikey == "public_admin_limit":
+            info["public_limit_reached"] = True
+            info["public_limit_error"] = "পাবলিক গ্রুপ/চ্যানেল তৈরির সীমা পূর্ণ"
+        elif ikey:
+            info["public_limit_reached"] = True
+            info["public_limit_error"] = str(pub_err)[:100]
+        else:
+            info["public_limit_error"] = str(pub_err)[:100]
+
+    # Compute overall status badge
+    issues = get_account_health_issues(acc_id)
+    info["issues"] = issues
+    max_ch = info["max_channels"]
+    if info["me_deleted"] or info["me_restricted"] or any(i["severity"] == "critical" for i in issues):
+        info["status"] = "critical"
+    elif (
+        info["public_limit_reached"]
+        or info["me_scam"]
+        or info["me_fake"]
+        or issues
+        or (joined_cnt is not None and joined_cnt >= int(max_ch * 0.9))
+    ):
+        info["status"] = "warning"
+    else:
+        info["status"] = "ok"
+
+    account_health_cache[acc_id] = dict(info)
+    return info
+
+async def check_spambot_live(acc_id: int | None) -> tuple[str, str]:
+    """Queries Telegram's official @SpamBot ONLY when the user explicitly clicks the live check button."""
+    if not acc_id:
+        return "offline", "🔌 আগে একটি অ্যাকাউন্ট কানেক্ট করুন।"
+    uc = user_clients.get(acc_id)
+    if uc is None:
+        return "offline", "🔌 অ্যাকাউন্ট সংযুক্ত নয় বা অফলাইন।"
+
+    now_ts = time.time()
+    cached = account_health_cache.get(acc_id, {})
+    if cached.get("spambot_summary") and (now_ts - cached.get("spambot_checked_ts", 0)) < 20:
+        return cached.get("spambot_status", "info"), cached["spambot_summary"]
+
+    try:
+        sb_ent = await uc.get_entity("SpamBot")
+        sent = await uc.send_message(sb_ent, "/start")
+        sent_id = getattr(sent, "id", 0) or 0
+        reply_text = ""
+        for _ in range(9):
+            await asyncio.sleep(0.5)
+            msgs = await uc.get_messages(sb_ent, limit=3)
+            for m in msgs:
+                if getattr(m, "id", 0) > sent_id and not getattr(m, "out", False) and (getattr(m, "text", None) or getattr(m, "raw_text", None)):
+                    reply_text = getattr(m, "raw_text", None) or getattr(m, "text", "")
+                    break
+            if reply_text:
+                break
+
+        status_code, summary = summarize_spambot_reply(reply_text)
+        if status_code == "ok":
+            clear_account_health_issue(acc_id, "spambot_limit")
+            clear_account_health_issue(acc_id, "peer_flood")
+        elif status_code == "limited":
+            record_account_health_issue(
+                acc_id, "spambot_limit", "@SpamBot স্প্যাম/গ্রুপ রেস্ট্রিকশন",
+                re.sub(r"\s+", " ", reply_text)[:180], severity="critical",
+            )
+        account_health_cache.setdefault(acc_id, {})["spambot_status"] = status_code
+        account_health_cache[acc_id]["spambot_summary"] = summary
+        account_health_cache[acc_id]["spambot_checked_ts"] = time.time()
+        return status_code, summary
+    except FloodWaitError as fl:
+        record_account_rate_limit(
+            acc_id, "spambot", fl.seconds, "@SpamBot চেক",
+            "ঘনঘন @SpamBot চেক করায় সাময়িক বিরতি দিয়েছে",
+        )
+        return "warning", f"⏳ @SpamBot চেক রেট-লিমিটে আছে ({format_duration_bn(fl.seconds)} পর আবার চেষ্টা করুন)।"
+    except Exception as sb_err:
+        classify_and_record_account_error(acc_id, sb_err, detail="@SpamBot")
+        return "warning", f"⚠️ @SpamBot চেক করা যায়নি: <code>{h(sb_err)}</code>"
+
+def build_rate_limit_text_and_buttons(
+    prof_key: str,
+    health_info: dict | None = None,
+    spambot_note: str = "",
+) -> tuple[str, list]:
     profile = get_profile(prof_key)
     acc_id = profile.get("active_account_id")
     active, expired = get_account_rate_limit_entries(acc_id)
     now_str = now_bst_str()
 
+    if health_info is None:
+        cached_h = dict(account_health_cache.get(acc_id, {})) if acc_id else {}
+        joined_list = dialog_caches.get(acc_id, {}).get("list") if acc_id else None
+        issues = get_account_health_issues(acc_id)
+        max_ch = 1000 if cached_h.get("me_premium") else 500
+        status = "no_account" if not acc_id else ("offline" if acc_id not in user_clients else cached_h.get("status", "ok"))
+        if issues and status == "ok":
+            status = "critical" if any(i["severity"] == "critical" for i in issues) else "warning"
+        health_info = {
+            **cached_h,
+            "status": status,
+            "connected": bool(acc_id and acc_id in user_clients),
+            "joined_count": len(joined_list) if isinstance(joined_list, list) else cached_h.get("joined_count"),
+            "max_channels": max_ch,
+            "issues": issues,
+        }
+
     lines = [
-        f"⏳ <b>টেলিগ্রাম রেট-লিমিট স্ট্যাটাস</b>\n",
+        f"⏳ <b>রেট-লিমিট ও অ্যাকাউন্ট হেলথ স্ট্যাটাস</b>\n",
         f"👤 <b>অ্যাকাউন্ট:</b> {get_account_badge(profile)}",
         f"🕒 <b>বর্তমান সময়:</b> <code>{now_str}</code>\n",
     ]
@@ -505,6 +829,69 @@ def build_rate_limit_text_and_buttons(prof_key: str) -> tuple[str, list]:
     if acc_id and acc_id in account_pace_delay:
         lines.append(f"\n⚡ <b>বর্তমান নিরাপদ ব্যাচ বিরতি:</b> <code>{account_pace_delay[acc_id]:.1f}s</code>")
 
+    # ---- Account Health & Group-Opening / Restriction Diagnostics ----
+    lines.append("\n🩺 <b>অ্যাকাউন্ট হেলথ ও রেস্ট্রিকশন চেক:</b>")
+    st_code = health_info.get("status", "ok")
+    if st_code == "no_account":
+        lines.append("• 🔌 কোনো অ্যাকাউন্ট কানেক্ট করা নেই। অ্যাকাউন্ট কানেক্ট করলে গ্রুপ খোলা ও রেস্ট্রিকশন স্ট্যাটাস দেখা যাবে।")
+    elif st_code == "offline":
+        lines.append("• 🔴 <b>অবস্থা:</b> সংযোগ বিচ্ছিন্ন বা সেশন অফলাইন (পুনরায় /login দিয়ে কানেক্ট করুন)")
+    else:
+        st_badge = (
+            "🔴 <b>সমস্যা / রেস্ট্রিকশন সনাক্ত হয়েছে</b>" if st_code == "critical"
+            else "🟡 <b>সতর্কতা আছে</b>" if st_code == "warning"
+            else "🟢 <b>সুস্থ ও স্বাভাবিক</b>"
+        )
+        tier_txt = "Premium" if health_info.get("me_premium") else "Standard (Free)"
+        lines.append(f"• <b>সামগ্রিক অবস্থা:</b> {st_badge} [<code>{tier_txt}</code>]")
+
+        # Public group/channel opening status
+        if health_info.get("public_limit_reached"):
+            pub_err = health_info.get("public_limit_error") or "সীমা পূর্ণ বা রেস্ট্রিক্টেড"
+            lines.append(f"• <b>পাবলিক গ্রুপ/চ্যানেল খোলা:</b> 🔴 {h(pub_err)}")
+        elif health_info.get("public_channels_count") is not None:
+            p_max = 20 if health_info.get("me_premium") else 10
+            p_cnt = health_info["public_channels_count"]
+            lines.append(f"• <b>পাবলিক গ্রুপ/চ্যানেল খোলা:</b> 🟢 খোলা যাবে (চালু পাবলিক: <code>{p_cnt}/~{p_max}</code>টি)")
+        else:
+            lines.append("• <b>পাবলিক গ্রুপ/চ্যানেল খোলা:</b> ℹ️ রিফ্রেশ চাপলে লাইভ যাচাই হবে")
+
+        # Joined groups/channels capacity (500 / 1000 cap)
+        j_cnt = health_info.get("joined_count")
+        m_ch = health_info.get("max_channels", 500)
+        if j_cnt is not None:
+            j_icon = "🔴 পূর্ণ" if j_cnt >= m_ch else ("🟡 প্রায় পূর্ণ" if j_cnt >= int(m_ch * 0.9) else "🟢 স্বাভাবিক")
+            lines.append(f"• <b>গ্রুপে জয়েন/খোলার ধারণক্ষমতা:</b> {j_icon} (<code>{j_cnt} / {m_ch}</code>টি গ্রুপ-চ্যানেল)")
+
+        # Account restriction/scam/deleted flags
+        flags = []
+        if health_info.get("me_deleted"):
+            flags.append("⛔ Deleted/Ban")
+        if health_info.get("me_restricted"):
+            r_list = health_info.get("restriction_reasons") or []
+            r_desc = ", ".join(r_list) if r_list else "Restricted"
+            flags.append(f"🚫 {h(r_desc)}")
+        if health_info.get("me_scam"):
+            flags.append("⚠️ Scam মার্ক")
+        if health_info.get("me_fake"):
+            flags.append("⚠️ Fake মার্ক")
+        lines.append(f"• <b>অফিশিয়াল অ্যাকাউন্ট ফ্ল্যাগ:</b> {' | '.join(flags) if flags else '🟢 পরিষ্কার (কোনো ব্যান/স্ক্যাম ফ্ল্যাগ নেই)'}")
+
+    issues = health_info.get("issues") or []
+    if issues:
+        lines.append("\n🚨 <b>সনাক্তকৃত ঝামেলা / রেস্ট্রিকশন তালিকা:</b>")
+        for idx_i, iss in enumerate(issues[:5], 1):
+            ic = "🔴" if iss.get("severity") == "critical" else "🟡"
+            det_i = f" (<code>{h(iss['detail'])}</code>)" if iss.get("detail") else ""
+            t_str = datetime.fromtimestamp(iss["ts"], tz=BST_TZ).strftime("%I:%M %p")
+            lines.append(f"{idx_i}. {ic} <b>{h(iss['label'])}</b>{det_i} [{t_str}]\n   ↳ {h(iss['reason'])}")
+
+    sb_display = spambot_note or health_info.get("spambot_summary") or ""
+    if sb_display:
+        lines.append(f"\n🛡️ <b>@SpamBot যাচাই:</b>\n{sb_display}")
+    elif st_code not in ("no_account", "offline"):
+        lines.append("\n💡 <i>গ্রুপ খোলা, মেসেজ বা স্প্যাম-রেস্ট্রিকশন অফিশিয়ালি যাচাই করতে নিচের <b>🛡️ @SpamBot লাইভ চেক</b> চাপুন।</i>")
+
     if expired:
         lines.append("\n📜 <b>সাম্প্রতিক শেষ হওয়া রেট-লিমিটসমূহ:</b>")
         for item in expired[:3]:
@@ -515,7 +902,10 @@ def build_rate_limit_text_and_buttons(prof_key: str) -> tuple[str, list]:
             )
 
     btns = [
-        [Button.inline("🔄 সময় রিফ্রেশ করুন", f"rl:{prof_key}".encode())],
+        [
+            Button.inline("🔄 সময় ও হেলথ রিফ্রেশ", f"rl:{prof_key}".encode()),
+            Button.inline("🛡️ @SpamBot লাইভ চেক", f"rl_sb:{prof_key}".encode()),
+        ],
         [Button.inline("👤 অন্য অ্যাকাউন্ট নির্বাচন / সুইচ", f"acc:{prof_key}".encode())],
         [Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
     ]
@@ -1458,6 +1848,7 @@ async def distribute_video(
                         await handle_flood(fl.seconds, u_client)
                         continue
                     except Exception as fwd_e:
+                        classify_and_record_account_error(_resolve_client_uid(u_client), fwd_e, detail=target_title)
                         err_s = str(fwd_e).lower()
                         if "protected chat" in err_s or "forwards" in err_s or "chat_forwards_restricted" in err_s:
                             restricted_source_chats.add(src_canon)
@@ -1483,6 +1874,7 @@ async def distribute_video(
                     except (ChatWriteForbiddenError, ChannelPrivateError, PeerIdInvalidError):
                         continue
                     except Exception as e:
+                        classify_and_record_account_error(_resolve_client_uid(u_client), e, detail=target_title)
                         err_s = str(e).lower()
                         if "protected chat" in err_s or "forwards" in err_s or "chat_forwards_restricted" in err_s:
                             restricted_source_chats.add(src_canon)
@@ -1520,6 +1912,7 @@ async def distribute_video(
                 logger.warning(f"{u_key} cannot write to {target_title} ({type(perm_err).__name__}), trying next client...")
                 continue
             except Exception as up_err:
+                classify_and_record_account_error(_resolve_client_uid(u_client), up_err, detail=target_title)
                 logger.error(f"Fallback upload error to {target_title} on {u_key}: {up_err}")
         return None
 
@@ -1638,6 +2031,7 @@ async def run_client_forever(client: TelegramClient, label: str):
             logger.error(f"❌ {label} session invalidated ({type(fatal_auth).__name__}). Reconnect via /login QR.")
             for k, v in list(user_clients.items()):
                 if v is client:
+                    classify_and_record_account_error(k, fatal_auth, detail=label)
                     user_clients.pop(k, None)
             break
         except Exception as e:
@@ -1645,6 +2039,11 @@ async def run_client_forever(client: TelegramClient, label: str):
                 logger.error(f"❌ {label} session duplicated/invalidated. Reconnect via /login QR.")
                 for k, v in list(user_clients.items()):
                     if v is client:
+                        record_account_health_issue(
+                            k, "session_invalid", "সেশন বিচ্ছিন্ন / ডুপ্লিকেট",
+                            "একই সেশন অন্য জায়গায় ব্যবহার হওয়ায় সংযোগ বিচ্ছিন্ন হয়েছে — আবার QR দিয়ে কানেক্ট করুন।",
+                            severity="critical", detail=label,
+                        )
                         user_clients.pop(k, None)
                 break
             logger.error(f"⚠️ {label} connection error ({e}). Reconnecting in {backoff}s...")
@@ -1892,6 +2291,7 @@ async def _batch_forward_unrestricted(
                 bot_only_targets.append(tid)
                 return False, False, False
             except Exception as e:
+                classify_and_record_account_error(acc_id, e, detail=s_title)
                 err_s = str(e).lower()
                 if "protected" in err_s or "chat_forwards_restricted" in err_s or ("forward" in err_s and "restrict" in err_s):
                     restricted_source_chats.add(src_canon)
@@ -2637,11 +3037,13 @@ async def resolve_chat_link_for_hunt(
         return None, False, "invalid"
     except tl_errors.InviteRequestSentError:
         return None, False, "approval_required"
-    except tl_errors.ChannelsTooMuchError:
+    except tl_errors.ChannelsTooMuchError as ctm:
+        classify_and_record_account_error(acc_id, ctm, detail=canon_key)
         return None, False, "too_many_channels"
     except (tl_errors.ChannelPrivateError, ValueError, PeerIdInvalidError):
         return None, False, "private"
     except Exception as e:
+        classify_and_record_account_error(acc_id, e, detail=canon_key)
         logger.debug(f"Hunt resolve error ({canon_key}): {e}")
         return None, False, "error"
 
@@ -3358,7 +3760,11 @@ def get_main_menu_buttons(prof_key: str, is_private: bool = True):
         [Button.inline(
             f"⏳ রেট-লিমিট ({len(get_account_rate_limit_entries(acc_id)[0])}টি সক্রিয় 🔴)"
             if get_account_rate_limit_entries(acc_id)[0]
-            else "⏳ রেট-লিমিট স্ট্যাটাস",
+            else (
+                f"🚨 অ্যাকাউন্ট সতর্কতা ({len(get_account_health_issues(acc_id))}টি সমস্যা)"
+                if get_account_health_issues(acc_id)
+                else "⏳ রেট-লিমিট স্ট্যাটাস"
+            ),
             f"rl:{prof_key}".encode(),
         )],
         [
@@ -4010,12 +4416,14 @@ async def bot_findlinks_cmd_handler(event):
     sender_id = getattr(event, "sender_id", None) or event.chat_id
     await prompt_link_hunt(event.reply, sender_id, prof_key)
 
-@bot_client.on(events.NewMessage(pattern=r"^/(limit|ratelimit|flood)(?:@autforwbdbot)?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/(limit|ratelimit|flood|health)(?:@autforwbdbot)?$"))
 async def bot_ratelimit_cmd_handler(event):
     if event.out or not await is_operator_authorized(event):
         return
     prof_key, _ = await resolve_profile_key_from_chat(event)
-    txt, btns = build_rate_limit_text_and_buttons(prof_key)
+    acc_id = get_profile(prof_key).get("active_account_id")
+    health_info = await inspect_account_health(acc_id, force_refresh=True)
+    txt, btns = build_rate_limit_text_and_buttons(prof_key, health_info=health_info)
     await event.reply(txt, buttons=btns)
 
 # ==================== BOT CALLBACK HANDLER ====================
@@ -4155,9 +4563,19 @@ async def bot_callback_handler(event):
         return
 
     if cmd == "rl":
-        txt, btns = build_rate_limit_text_and_buttons(prof_key)
-        active_cnt = len(get_account_rate_limit_entries(profile.get("active_account_id"))[0])
-        await event.answer(f"⏳ {active_cnt}টি সক্রিয় রেট-লিমিট" if active_cnt else "🟢 কোনো সক্রিয় লিমিট নেই", alert=False)
+        acc_id = profile.get("active_account_id")
+        await event.answer("🔄 রেট-লিমিট ও অ্যাকাউন্ট হেলথ চেক হচ্ছে...", alert=False)
+        health_info = await inspect_account_health(acc_id, force_refresh=True)
+        txt, btns = build_rate_limit_text_and_buttons(prof_key, health_info=health_info)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "rl_sb":
+        acc_id = profile.get("active_account_id")
+        await event.answer("🛡️ @SpamBot এর সাথে লাইভ যাচাই করা হচ্ছে...", alert=False)
+        _, sb_note = await check_spambot_live(acc_id)
+        health_info = await inspect_account_health(acc_id, force_refresh=False)
+        txt, btns = build_rate_limit_text_and_buttons(prof_key, health_info=health_info, spambot_note=sb_note)
         await safe_edit_message(event, txt, buttons=btns)
         return
 
