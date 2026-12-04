@@ -315,6 +315,9 @@ pending_logins: dict[int, dict] = {}
 # Pending & active Link Hunter scans
 pending_link_hunts: dict[int, dict] = {}
 active_link_hunts: dict[str, dict] = {}
+# Pending & active Member Username/Phone Exports ("👤 ইউজার নাম আনুন")
+pending_user_exports: dict[int, dict] = {}
+active_user_exports: dict[str, dict] = {}
 # Per-profile active bulk sync tracking
 active_syncs: dict[str, dict] = {}
 # Deduplicate dual delivery when both Userbot & Bot see the same source post
@@ -347,6 +350,11 @@ _TELETHON_FLOOD_BUCKETS = {
         "join_channel",
         "পাবলিক গ্রুপে জয়েন",
         "একটানা অনেকগুলো পাবলিক গ্রুপ/চ্যানেলে জয়েন করায় টেলিগ্রাম জয়েন রেট-লিমিট দিয়েছে",
+    ),
+    functions.channels.GetParticipantsRequest.CONSTRUCTOR_ID: (
+        "participants",
+        "মেম্বার লিস্ট সংগ্রহ",
+        "গ্রুপের মেম্বার লিস্ট লোড করায় টেলিগ্রাম সাময়িক বিরতি দিয়েছে",
     ),
     functions.contacts.ResolveUsernameRequest.CONSTRUCTOR_ID: (
         "resolve_user",
@@ -3927,6 +3935,7 @@ async def prompt_link_hunt(send_or_edit_fn, sender_id: int, prof_key: str, page:
         return
 
     pending_logins.pop(sender_id, None)
+    pending_user_exports.pop(sender_id, None)
     pending_link_hunts[sender_id] = {"prof_key": prof_key, "created_at": time.monotonic()}
 
     # Load ALL joined groups & channels (main + archived) so user can pick ANY joined group, not just own/top 4
@@ -3973,6 +3982,555 @@ async def prompt_link_hunt(send_or_edit_fn, sender_id: int, prof_key: str, page:
         f"💡 <i>বট ওই গ্রুপের ভেতরের সব লিংক একটি একটি করে চেক করে, যেসব গ্রুপ/চ্যানেলে <b>{HUNT_MIN_VIDEOS}টি বা তার বেশি ভিডিও</b> আছে সবগুলোর লিংকসহ একসাথে রিপোর্ট দিবে!</i>\n\n"
         f"📊 <b>আপনার জয়েন করা মোট গ্রুপ/চ্যানেল:</b> <code>{len(all_items)}</code> টি | 🕒 <code>{scan_time}</code>\n"
         "নিচ থেকে আপনার নিজের বা জয়েন থাকা যেকোনো গ্রুপে চাপুন (পরবর্তী পেজ দেখতে ➡️ চাপুন):",
+        buttons=btns,
+    )
+
+# ==================== MEMBER USERNAME / PHONE EXPORTER ====================
+
+def get_active_user_export(prof_key: str) -> dict:
+    prof_key = str(prof_key)
+    if prof_key not in active_user_exports:
+        active_user_exports[prof_key] = {"running": False, "should_stop": False, "task": None}
+    return active_user_exports[prof_key]
+
+def trigger_user_export_stop(prof_key: str, sender_id: int | None = None) -> tuple[bool, str]:
+    candidates = [str(prof_key)]
+    if sender_id is not None:
+        candidates.append(str(sender_id))
+    for k in list(active_user_exports.keys()):
+        if k not in candidates:
+            candidates.append(k)
+    for k in candidates:
+        st = active_user_exports.get(k)
+        if st and st.get("running"):
+            st["should_stop"] = True
+            t = st.get("task")
+            if t and not t.done():
+                t.cancel()
+            return True, k
+    return False, str(prof_key)
+
+def _extract_member_record(user) -> tuple[dict | None, str]:
+    """Extracts @username and visible phone from a Telegram User object. Returns (record, category)."""
+    if getattr(user, "deleted", False):
+        return None, "deleted"
+    if getattr(user, "bot", False):
+        return None, "bot"
+
+    uname = (getattr(user, "username", None) or "").strip()
+    if not uname:
+        for u_obj in (getattr(user, "usernames", None) or []):
+            if getattr(u_obj, "active", True) and getattr(u_obj, "username", None):
+                uname = str(u_obj.username).strip()
+                break
+
+    raw_phone = (getattr(user, "phone", None) or "").strip()
+    phone = f"+{raw_phone}" if raw_phone and not raw_phone.startswith("+") else raw_phone
+    full_name = f"{getattr(user, 'first_name', '') or ''} {getattr(user, 'last_name', '') or ''}".strip()
+
+    if not uname and not phone:
+        return None, "no_handle"
+
+    return {
+        "id": int(getattr(user, "id", 0) or 0),
+        "username": f"@{uname}" if uname else "",
+        "phone": phone,
+        "name": full_name[:36],
+    }, "collected"
+
+def format_user_export_chunks(
+    src_title: str,
+    records: list[dict],
+    stats: dict,
+    stop_reason: str = "",
+    max_chars: int = 3800,
+) -> list[str]:
+    """Formats extracted usernames & visible phones into Telegram-safe <=4096 HTML chunks."""
+    header_badge = "👤 <b>গ্রুপ মেম্বার ইউজারনেম ও নম্বর তালিকা</b>" if not stop_reason else f"⚠️ <b>আংশিক ইউজার তালিকা ({h(stop_reason)})</b>"
+    hdr = (
+        f"{header_badge}\n\n"
+        f"📂 <b>উৎস গ্রুপ:</b> {h(src_title)}\n"
+        f"👥 <b>মোট স্ক্যান করা সদস্য:</b> <code>{stats.get('total_scanned', 0)}</code> জন\n"
+        f"🔹 <b>@username পাওয়া গেছে:</b> <code>{stats.get('with_username', 0)}</code> জন\n"
+        f"📱 <b>ফোন নম্বর পাওয়া গেছে:</b> <code>{stats.get('with_phone', 0)}</code> জন\n"
+        f"🙈 <b>ইউজারনেম ও নম্বর প্রাইভেট/নেই:</b> <code>{stats.get('no_handle', 0)}</code> জন\n"
+        f"📋 <b>মোট তালিকাভুক্ত:</b> <code>{len(records)}</code> জন\n"
+        f"🕒 <b>সময়:</b> <code>{now_bst_str()}</code>"
+    )
+    if not records:
+        return [hdr + "\n\nℹ️ এই গ্রুপে প্রদর্শনযোগ্য কোনো @username বা পাবলিক ফোন নম্বর পাওয়া যায়নি।"]
+
+    formatted_lines = []
+    for idx, rec in enumerate(records, 1):
+        parts = []
+        if rec.get("username"):
+            parts.append(f"<code>{h(rec['username'])}</code>")
+        if rec.get("phone"):
+            parts.append(f"<code>{h(rec['phone'])}</code>")
+        if rec.get("name"):
+            parts.append(f"({h(rec['name'])})")
+        formatted_lines.append(f"{idx}. {' | '.join(parts)}")
+
+    chunks: list[str] = []
+    cur = hdr + "\n\n"
+    for line in formatted_lines:
+        if len(cur) + len(line) + 2 > max_chars:
+            chunks.append(cur.rstrip())
+            cur = f"👤 <b>{h(src_title)} (চলমান তালিকা)</b>\n\n{line}\n"
+        else:
+            cur += line + "\n"
+    if cur.strip():
+        chunks.append(cur.rstrip())
+    return chunks
+
+async def collect_group_members(
+    uc: TelegramClient,
+    src_ent,
+    acc_id: int | None,
+    src_title: str,
+    should_stop_fn=None,
+    progress_cb=None,
+) -> tuple[list[dict], dict, str]:
+    stats = {
+        "total_scanned": 0,
+        "with_username": 0,
+        "with_phone": 0,
+        "no_handle": 0,
+        "bots_skipped": 0,
+        "deleted_skipped": 0,
+    }
+    records: list[dict] = []
+    seen_uids: set[int] = set()
+    stop_reason = ""
+
+    try:
+        async for member in uc.iter_participants(src_ent, aggressive=False):
+            if should_stop_fn and should_stop_fn():
+                stop_reason = "ব্যবহারকারী থামিয়েছেন"
+                break
+            stats["total_scanned"] += 1
+            rec, cat = _extract_member_record(member)
+            if cat == "deleted":
+                stats["deleted_skipped"] += 1
+            elif cat == "bot":
+                stats["bots_skipped"] += 1
+            elif cat == "no_handle":
+                stats["no_handle"] += 1
+            elif rec:
+                uid = rec["id"]
+                if uid and uid in seen_uids:
+                    continue
+                if uid:
+                    seen_uids.add(uid)
+                if rec["username"]:
+                    stats["with_username"] += 1
+                if rec["phone"]:
+                    stats["with_phone"] += 1
+                records.append(rec)
+
+            if progress_cb and stats["total_scanned"] % 50 == 0:
+                await progress_cb(stats, len(records))
+    except FloodWaitError as fl:
+        record_account_rate_limit(
+            acc_id,
+            "participants",
+            fl.seconds,
+            "মেম্বার লিস্ট সংগ্রহ",
+            "একসাথে অনেক মেম্বার লোড করায় টেলিগ্রাম সাময়িক বিরতি দিয়েছে",
+            detail=src_title,
+        )
+        stop_reason = f"টেলিগ্রাম রেট-লিমিট ({fl.seconds}s) — আংশিক তালিকা"
+    except asyncio.CancelledError:
+        stop_reason = "ব্যবহারকারী থামিয়েছেন"
+    except Exception as e:
+        err_name = type(e).__name__
+        if "ChatAdminRequired" in err_name or "CHAT_ADMIN_REQUIRED" in str(e).upper():
+            stop_reason = "অ্যাডমিন পারমিশন প্রয়োজন (মেম্বার লিস্ট লুকানো আছে)"
+        else:
+            classify_and_record_account_error(acc_id, e, detail=src_title)
+            stop_reason = f"ত্রুটি: {err_name}"
+
+    return records, stats, stop_reason
+
+async def deliver_user_export_to_target(
+    uc: TelegramClient | None,
+    acc_id: int | None,
+    tgt_input,
+    src_title: str,
+    records: list[dict],
+    stats: dict,
+    stop_reason: str = "",
+) -> tuple[bool, str, str]:
+    """Resolves target chat and sends collected member usernames/phones cleanly (chunks or .txt file when >250)."""
+    sender_client = None
+    tgt_ent = None
+    tgt_title = str(tgt_input)
+
+    if bot_client.is_connected():
+        tgt_ent = await get_entity_safe(bot_client, tgt_input, "bot")
+        if tgt_ent is not None:
+            sender_client = bot_client
+    if tgt_ent is None and uc is not None:
+        tgt_ent = await get_entity_safe(uc, tgt_input, f"u_{acc_id}" if acc_id else "default")
+        if tgt_ent is None:
+            try:
+                tgt_ent, _, _ = await resolve_chat_link_for_hunt(uc, str(tgt_input), allow_join=False, acc_id=acc_id)
+            except Exception:
+                tgt_ent = None
+        if tgt_ent is not None:
+            sender_client = uc
+
+    if sender_client is None or tgt_ent is None:
+        return False, tgt_title, "টার্গেট গ্রুপ/চ্যাট খুঁজে পাওয়া যায়নি বা অ্যাক্সেস নেই।"
+
+    tgt_title = (
+        getattr(tgt_ent, "title", None)
+        or f"{getattr(tgt_ent, 'first_name', '') or ''} {getattr(tgt_ent, 'last_name', '') or ''}".strip()
+        or str(tgt_input)
+    )
+
+    chunks = format_user_export_chunks(src_title, records, stats, stop_reason=stop_reason)
+
+    async def _send_with_fallback(msg_text: str, file_path: Path | None = None):
+        nonlocal sender_client, tgt_ent
+        try:
+            if file_path is not None:
+                await sender_client.send_file(tgt_ent, str(file_path), caption=msg_text)
+            else:
+                await sender_client.send_message(tgt_ent, msg_text, link_preview=False)
+            return True, ""
+        except FloodWaitError as fl:
+            record_account_rate_limit(
+                acc_id if sender_client is uc else None,
+                "send_export",
+                fl.seconds,
+                "ইউজার তালিকা প্রেরণ",
+                "দ্রুত একাধিক মেসেজ পাঠানোর কারণে সাময়িক বিরতি দিয়েছে",
+                detail=tgt_title,
+            )
+            if fl.seconds <= 60:
+                await asyncio.sleep(fl.seconds + 1)
+                if file_path is not None:
+                    await sender_client.send_file(tgt_ent, str(file_path), caption=msg_text)
+                else:
+                    await sender_client.send_message(tgt_ent, msg_text, link_preview=False)
+                return True, ""
+            return False, f"রেট-লিমিট ({fl.seconds}s)"
+        except (ChatWriteForbiddenError, ChannelPrivateError, PeerIdInvalidError) as perm_err:
+            if sender_client is bot_client and uc is not None:
+                alt_ent = await get_entity_safe(uc, tgt_input, f"u_{acc_id}" if acc_id else "default")
+                if alt_ent is not None:
+                    sender_client = uc
+                    tgt_ent = alt_ent
+                    if file_path is not None:
+                        await sender_client.send_file(tgt_ent, str(file_path), caption=msg_text)
+                    else:
+                        await sender_client.send_message(tgt_ent, msg_text, link_preview=False)
+                    return True, ""
+            classify_and_record_account_error(acc_id if sender_client is uc else None, perm_err, detail=tgt_title)
+            return False, f"টার্গেট গ্রুপে মেসেজ পাঠানোর অনুমতি নেই ({type(perm_err).__name__})"
+        except Exception as err:
+            return False, str(err)[:120]
+
+    # When large (>250 users), send concise summary + complete UTF-8 .txt file to avoid message flood
+    if len(records) > 250:
+        tmp_txt = TEMP_DIR / f"members_{int(time.time())}.txt"
+        try:
+            lines_out = [
+                f"Source: {src_title}",
+                f"Total Scanned: {stats.get('total_scanned', 0)} | Listed: {len(records)}",
+                f"Usernames: {stats.get('with_username', 0)} | Phones: {stats.get('with_phone', 0)} | Private/None: {stats.get('no_handle', 0)}",
+                "=" * 50,
+            ]
+            for idx, rec in enumerate(records, 1):
+                row_items = [x for x in (rec.get("username"), rec.get("phone"), rec.get("name")) if x]
+                lines_out.append(f"{idx}. {' | '.join(row_items)}")
+            tmp_txt.write_text("\n".join(lines_out) + "\n", encoding="utf-8")
+            cap = format_user_export_chunks(src_title, [], stats, stop_reason=stop_reason)[0].split("\n\nℹ️", 1)[0]
+            ok, err_s = await _send_with_fallback(cap[:1000], file_path=tmp_txt)
+            return ok, tgt_title, err_s
+        finally:
+            try:
+                tmp_txt.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    for idx_c, ch in enumerate(chunks):
+        ok, err_s = await _send_with_fallback(ch)
+        if not ok:
+            return False, tgt_title, err_s
+        if idx_c < len(chunks) - 1:
+            await asyncio.sleep(1.2)
+    return True, tgt_title, ""
+
+async def run_user_export(
+    prof_key: str,
+    acc_id: int | None,
+    src_input,
+    src_title: str,
+    tgt_input,
+    tgt_title: str,
+    reply_chat_id: int,
+    status_msg_id: int,
+):
+    export_state = get_active_user_export(prof_key)
+    export_state["running"] = True
+    export_state["should_stop"] = False
+
+    uc = user_clients.get(acc_id) if acc_id else None
+    if uc is None:
+        export_state["running"] = False
+        export_state["task"] = None
+        await bot_client.edit_message(
+            reply_chat_id,
+            status_msg_id,
+            "⚠️ অ্যাকাউন্ট সংযুক্ত নেই। আগে <b>📲 এই অ্যাকাউন্ট কানেক্ট করুন</b> চাপুন।",
+            buttons=[[Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
+        )
+        return
+
+    try:
+        src_ent = await get_entity_safe(uc, src_input, f"u_{acc_id}")
+        if src_ent is None:
+            try:
+                src_ent, _, _ = await resolve_chat_link_for_hunt(uc, str(src_input), allow_join=False, acc_id=acc_id)
+            except Exception:
+                src_ent = None
+        if src_ent is None:
+            await bot_client.edit_message(
+                reply_chat_id,
+                status_msg_id,
+                "❌ নির্বাচিত সোর্স গ্রুপ খুঁজে পাওয়া যায়নি বা অ্যাকাউন্টটি সেই গ্রুপে জয়েন নেই।",
+                buttons=[[Button.inline("👤 আবার চেষ্টা করুন", f"ue_src:{prof_key}:0".encode())], [Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
+            )
+            return
+
+        real_src_title = getattr(src_ent, "title", None) or src_title or str(src_input)
+        last_edit = time.monotonic()
+
+        async def _on_prog(st_dict, listed_cnt):
+            nonlocal last_edit
+            now_m = time.monotonic()
+            if now_m - last_edit < 3.5:
+                return
+            last_edit = now_m
+            try:
+                await bot_client.edit_message(
+                    reply_chat_id,
+                    status_msg_id,
+                    f"👤 <b>ইউজারনেম ও নম্বর সংগ্রহ চলছে...</b>\n\n"
+                    f"📂 <b>সোর্স গ্রুপ:</b> {h(real_src_title)}\n"
+                    f"🔎 <b>স্ক্যান করা সদস্য:</b> <code>{st_dict['total_scanned']}</code> জন\n"
+                    f"🔹 <b>@username:</b> <code>{st_dict['with_username']}</code> | 📱 <b>ফোন:</b> <code>{st_dict['with_phone']}</code>",
+                    buttons=[[Button.inline("🛑 থামান", f"ue_stp:{prof_key}".encode())]],
+                )
+            except Exception:
+                pass
+
+        records, stats, stop_reason = await collect_group_members(
+            uc,
+            src_ent,
+            acc_id,
+            real_src_title,
+            should_stop_fn=lambda: bool(export_state["should_stop"]),
+            progress_cb=_on_prog,
+        )
+
+        nav_btns = [
+            [Button.inline("👤 আরেকটি গ্রুপ থেকে আনুন", f"ue_src:{prof_key}:0".encode())],
+            [Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
+        ]
+
+        if stop_reason.startswith("অ্যাডমিন পারমিশন") and not records:
+            await bot_client.edit_message(
+                reply_chat_id,
+                status_msg_id,
+                f"🔒 <b>মেম্বার লিস্ট পাওয়া যায়নি!</b>\n\n"
+                f"📂 <b>সোর্স:</b> {h(real_src_title)}\n"
+                f"ℹ️ কারণ: এই গ্রুপের অ্যাডমিনরা মেম্বার তালিকা লুকিয়ে (Hide Members) রেখেছেন অথবা চ্যানেলের সদস্য দেখতে অ্যাডমিন অধিকার প্রয়োজন।",
+                buttons=nav_btns,
+            )
+            return
+
+        ok, final_tgt_title, err_msg = await deliver_user_export_to_target(
+            uc, acc_id, tgt_input, real_src_title, records, stats, stop_reason=stop_reason
+        )
+
+        if ok:
+            note_stop = f"\n⚠️ <b>স্ট্যাটাস:</b> {h(stop_reason)}" if stop_reason else ""
+            await bot_client.edit_message(
+                reply_chat_id,
+                status_msg_id,
+                f"✅ <b>ইউজার তালিকা টার্গেট গ্রুপে পাঠানো হয়েছে!</b>\n\n"
+                f"📂 <b>সোর্স:</b> {h(real_src_title)}\n"
+                f"🎯 <b>টার্গেট:</b> {h(final_tgt_title)}\n"
+                f"👥 <b>মোট স্ক্যান:</b> <code>{stats['total_scanned']}</code> জন\n"
+                f"🔹 <b>@username:</b> <code>{stats['with_username']}</code> জন | 📱 <b>ফোন:</b> <code>{stats['with_phone']}</code> জন\n"
+                f"🙈 <b>ইউজারনেম/নম্বর প্রাইভেট:</b> <code>{stats['no_handle']}</code> জন{note_stop}",
+                buttons=nav_btns,
+            )
+        else:
+            await bot_client.edit_message(
+                reply_chat_id,
+                status_msg_id,
+                f"❌ <b>টার্গেট গ্রুপে পাঠানো যায়নি!</b>\n\n"
+                f"🎯 <b>টার্গেট:</b> {h(final_tgt_title)}\n"
+                f"⚠️ <b>কারণ:</b> <code>{h(err_msg)}</code>\n"
+                f"📊 সংগৃহীত হয়েছিল: <code>{len(records)}</code> জন।",
+                buttons=nav_btns,
+            )
+    finally:
+        export_state["running"] = False
+        export_state["task"] = None
+
+async def _load_user_picker_items(acc_id: int | None, prof: dict, force_refresh: bool = False) -> tuple[list[dict], str]:
+    items, scan_time = await scan_account_dialogs(acc_id, force_refresh=force_refresh)
+    if not items and prof.get("source_ids"):
+        s_titles = prof.get("source_titles", {})
+        items = [
+            {"id": sid, "title": s_titles.get(str(sid), str(sid)), "type": "group", "source": "saved"}
+            for sid in prof.get("source_ids", [])
+        ]
+    return items, scan_time
+
+async def prompt_user_export_source(send_or_edit_fn, sender_id: int, prof_key: str, page: int = 0, force_refresh: bool = False):
+    profile = get_profile(prof_key)
+    acc_id = profile.get("active_account_id")
+    if (not acc_id or acc_id not in user_clients) and user_clients:
+        if sender_id in user_clients:
+            acc_id = sender_id
+        elif sender_id == DEFAULT_OWNER_ID and len(user_clients) == 1:
+            acc_id = next(iter(user_clients))
+        if acc_id and acc_id in user_clients:
+            profile["active_account_id"] = acc_id
+            save_state()
+
+    if not acc_id or acc_id not in user_clients:
+        await send_or_edit_fn(
+            "⚠️ গ্রুপের মেম্বার লিস্ট আনতে আপনার টেলিগ্রাম অ্যাকাউন্ট কানেক্ট থাকতে হবে।",
+            buttons=[
+                [Button.inline("📲 অ্যাকাউন্ট কানেক্ট করুন", f"login:{prof_key}".encode())],
+                [Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
+            ],
+        )
+        return
+
+    exp_state = get_active_user_export(prof_key)
+    if exp_state.get("running"):
+        await send_or_edit_fn(
+            "⚠️ ইতিমধ্যেই একটি ইউজার লিস্ট সংগ্রহের কাজ চলছে!",
+            buttons=[[Button.inline("🛑 চলমান কাজ থামান", f"ue_stp:{prof_key}".encode())], [Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
+        )
+        return
+
+    pending_logins.pop(sender_id, None)
+    pending_link_hunts.pop(sender_id, None)
+    pending_user_exports[sender_id] = {"prof_key": prof_key, "step": "WAIT_SOURCE", "created_at": time.monotonic()}
+
+    all_items, scan_time = await _load_user_picker_items(acc_id, profile, force_refresh=force_refresh)
+    per_page = 10
+    total_pages = max(1, (len(all_items) + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    current_slice = all_items[page * per_page : (page + 1) * per_page]
+
+    btns = []
+    for it in current_slice:
+        cid = it["id"]
+        cb = f"ue_ss:{prof_key}:{cid}".encode()
+        if len(cb) <= 64:
+            icon = "📢" if it.get("type") == "channel" else "👥"
+            title = str(it.get("title", cid))[:26]
+            btns.append([Button.inline(f"{icon} {title}", cb)])
+
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(Button.inline("⬅️ পূর্ববর্তী", f"ue_src:{prof_key}:{page - 1}".encode()))
+        nav.append(Button.inline(f"📄 {page + 1}/{total_pages}", b"noop"))
+        if page < total_pages - 1:
+            nav.append(Button.inline("পরবর্তী ➡️", f"ue_src:{prof_key}:{page + 1}".encode()))
+        if nav:
+            btns.append(nav)
+
+    btns.append([
+        Button.inline("🔄 গ্রুপ তালিকা রিফ্রেশ", f"ue_rfs:{prof_key}".encode()),
+        Button.inline("❌ বাতিল করুন", f"ue_can:{prof_key}".encode()),
+    ])
+
+    await send_or_edit_fn(
+        "👤 <b>ইউজার নাম ও নম্বর আনুন — ধাপ ১/২ (সোর্স গ্রুপ)</b>\n\n"
+        "নিচ থেকে যে গ্রুপের সব সদস্যের <b>@username / ফোন নম্বর</b> আনতে চান সেটি সিলেক্ট করুন (অথবা সরাসরি চ্যাটে ওই গ্রুপের লিংক বা @username পাঠান):\n\n"
+        f"📊 <b>মোট গ্রুপ:</b> <code>{len(all_items)}</code> টি | 🕒 <code>{scan_time}</code>",
+        buttons=btns,
+    )
+
+async def prompt_user_export_target(send_or_edit_fn, sender_id: int, prof_key: str, page: int = 0):
+    profile = get_profile(prof_key)
+    st = pending_user_exports.get(sender_id)
+    if not st or not st.get("source"):
+        await prompt_user_export_source(send_or_edit_fn, sender_id, prof_key, page=0)
+        return
+
+    acc_id = profile.get("active_account_id")
+    all_items, scan_time = await scan_account_dialogs(acc_id, force_refresh=False)
+
+    # Prioritize configured target_ids at top cleanly, then remaining chats
+    tgt_ids = profile.get("target_ids", [])
+    tgt_canons = {to_canonical_id(x) for x in tgt_ids}
+    prioritized: list[dict] = []
+    seen_canons: set[int] = set()
+    for tid in tgt_ids:
+        tcanon = to_canonical_id(tid)
+        if tcanon not in seen_canons:
+            seen_canons.add(tcanon)
+            prioritized.append({
+                "id": tid,
+                "title": profile.get("target_titles", {}).get(str(tid), str(tid)),
+                "is_saved_tgt": True,
+            })
+    for it in all_items:
+        icanon = to_canonical_id(it["id"])
+        if icanon not in seen_canons:
+            seen_canons.add(icanon)
+            prioritized.append({
+                "id": it["id"],
+                "title": it.get("title", str(it["id"])),
+                "is_saved_tgt": icanon in tgt_canons,
+            })
+
+    per_page = 10
+    total_pages = max(1, (len(prioritized) + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    current_slice = prioritized[page * per_page : (page + 1) * per_page]
+
+    btns = []
+    for it in current_slice:
+        tid = it["id"]
+        cb = f"ue_st:{prof_key}:{tid}".encode()
+        if len(cb) <= 64:
+            icon = "🎯" if it.get("is_saved_tgt") else "📤"
+            btns.append([Button.inline(f"{icon} {str(it['title'])[:26]}", cb)])
+
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(Button.inline("⬅️ পূর্ববর্তী", f"ue_tgt:{prof_key}:{page - 1}".encode()))
+        nav.append(Button.inline(f"📄 {page + 1}/{total_pages}", b"noop"))
+        if page < total_pages - 1:
+            nav.append(Button.inline("পরবর্তী ➡️", f"ue_tgt:{prof_key}:{page + 1}".encode()))
+        if nav:
+            btns.append(nav)
+
+    btns.append([
+        Button.inline("🔙 সোর্স বদলান", f"ue_src:{prof_key}:0".encode()),
+        Button.inline("❌ বাতিল করুন", f"ue_can:{prof_key}".encode()),
+    ])
+
+    await send_or_edit_fn(
+        "🎯 <b>ইউজার নাম ও নম্বর আনুন — ধাপ ২/২ (টার্গেট গ্রুপ)</b>\n\n"
+        f"📌 <b>নির্বাচিত সোর্স:</b> {h(st.get('source_title', st['source']))}\n\n"
+        "এবার নিচ থেকে কোন <b>টার্গেট গ্রুপে</b> সব ইউজারনেম/ফোন নম্বর লিস্ট পাঠাবেন সেটি সিলেক্ট করুন (অথবা চ্যাটে টার্গেট গ্রুপের লিংক বা আইডি পাঠান):\n"
+        f"🕒 <code>{scan_time}</code>",
         buttons=btns,
     )
 
@@ -4063,6 +4621,7 @@ def get_main_menu_buttons(prof_key: str, is_private: bool = True):
                 f"aj_pg:{prof_key}:0".encode(),
             ),
         ],
+        [Button.inline("👤 ইউজার নাম আনুন", f"ue_src:{prof_key}:0".encode())],
         [Button.inline(
             f"⏳ রেট-লিমিট ({len(get_account_rate_limit_entries(acc_id)[0])}টি সক্রিয় 🔴)"
             if get_account_rate_limit_entries(acc_id)[0]
@@ -4824,6 +5383,14 @@ async def bot_joined_cmd_handler(event):
     txt, btns = build_auto_joined_page_text_and_buttons(prof_key, page=0)
     await event.reply(txt, buttons=btns)
 
+@bot_client.on(events.NewMessage(pattern=r"^/(users|usernames|members)(?:@autforwbdbot)?$"))
+async def bot_users_cmd_handler(event):
+    if event.out or not await is_operator_authorized(event):
+        return
+    prof_key, _ = await resolve_profile_key_from_chat(event)
+    sender_id = getattr(event, "sender_id", None) or event.chat_id
+    await prompt_user_export_source(event.reply, sender_id, prof_key, page=0)
+
 # ==================== BOT CALLBACK HANDLER ====================
 
 @bot_client.on(events.CallbackQuery)
@@ -4956,7 +5523,110 @@ async def bot_callback_handler(event):
 
     if cmd == "home":
         pending_link_hunts.pop(cb_uid, None)
+        pending_user_exports.pop(cb_uid, None)
         await event.answer()
+        await safe_edit_message(event, get_main_menu_text(prof_key), buttons=get_main_menu_buttons(prof_key, is_private=event.is_private))
+        return
+
+    if cmd in ("ue_src", "ue_rfs"):
+        force_ref = (cmd == "ue_rfs")
+        pg = int(parts[2]) if (cmd == "ue_src" and len(parts) > 2 and parts[2].isdigit()) else 0
+        acc_id = profile.get("active_account_id")
+        if force_ref:
+            await event.answer("🔄 সব গ্রুপ ও চ্যানেল রিফ্রেশ হচ্ছে...", alert=False)
+        elif not acc_id or not dialog_caches.get(acc_id, {}).get("list"):
+            await event.answer("👤 গ্রুপ তালিকা লোড হচ্ছে...", alert=False)
+        else:
+            await event.answer()
+        async def _ue_edit(txt, buttons=None):
+            return await safe_edit_message(event, txt, buttons=buttons)
+        await prompt_user_export_source(_ue_edit, cb_uid, prof_key, page=pg, force_refresh=force_ref)
+        return
+
+    if cmd == "ue_ss":
+        cid_str = parts[2] if len(parts) > 2 else ""
+        src_val = int(cid_str) if cid_str.lstrip("-").isdigit() else cid_str
+        acc_id = profile.get("active_account_id")
+        s_title = profile.get("source_titles", {}).get(cid_str, "")
+        if not s_title and acc_id:
+            for d in dialog_caches.get(acc_id, {}).get("list", []):
+                if str(d.get("id")) == cid_str or (cid_str.lstrip("-").isdigit() and to_canonical_id(d.get("id", 0)) == to_canonical_id(int(cid_str))):
+                    s_title = d.get("title", "")
+                    break
+        s_title = s_title or cid_str
+        pending_logins.pop(cb_uid, None)
+        pending_link_hunts.pop(cb_uid, None)
+        pending_user_exports[cb_uid] = {
+            "prof_key": prof_key,
+            "step": "WAIT_TARGET",
+            "source": src_val,
+            "source_title": s_title,
+            "created_at": time.monotonic(),
+        }
+        await event.answer(f"📌 সোর্স নির্বাচিত: {s_title[:20]}", alert=False)
+        async def _ue_edit_tgt(txt, buttons=None):
+            return await safe_edit_message(event, txt, buttons=buttons)
+        await prompt_user_export_target(_ue_edit_tgt, cb_uid, prof_key, page=0)
+        return
+
+    if cmd == "ue_tgt":
+        pg = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        await event.answer()
+        async def _ue_edit_tgt2(txt, buttons=None):
+            return await safe_edit_message(event, txt, buttons=buttons)
+        await prompt_user_export_target(_ue_edit_tgt2, cb_uid, prof_key, page=pg)
+        return
+
+    if cmd == "ue_st":
+        tid_str = parts[2] if len(parts) > 2 else ""
+        st_ue = pending_user_exports.pop(cb_uid, None)
+        if not st_ue or not st_ue.get("source"):
+            await event.answer("⚠️ সেশন মেয়াদোত্তীর্ণ — আবার সোর্স গ্রুপ সিলেক্ট করুন।", alert=True)
+            async def _ue_edit_re(txt, buttons=None):
+                return await safe_edit_message(event, txt, buttons=buttons)
+            await prompt_user_export_source(_ue_edit_re, cb_uid, prof_key, page=0)
+            return
+        exp_state = get_active_user_export(prof_key)
+        if exp_state.get("running"):
+            await event.answer("⚠️ ইতিমধ্যেই একটি ইউজার সংগ্রহ চলছে!", alert=True)
+            return
+        tgt_val = int(tid_str) if tid_str.lstrip("-").isdigit() else tid_str
+        tgt_title = profile.get("target_titles", {}).get(tid_str, "")
+        acc_id = profile.get("active_account_id")
+        if not tgt_title and acc_id:
+            for d in dialog_caches.get(acc_id, {}).get("list", []):
+                if str(d.get("id")) == tid_str:
+                    tgt_title = d.get("title", "")
+                    break
+        tgt_title = tgt_title or tid_str
+        await event.answer("👤 ইউজারনেম সংগ্রহ শুরু হচ্ছে...")
+        status_msg = await safe_edit_message(
+            event,
+            f"👤 <b>ইউজারনেম ও নম্বর সংগ্রহ শুরু হচ্ছে...</b>\n"
+            f"📂 <b>সোর্স:</b> {h(st_ue.get('source_title', ''))}\n"
+            f"🎯 <b>টার্গেট:</b> {h(tgt_title)}",
+            buttons=[[Button.inline("🛑 থামান", f"ue_stp:{prof_key}".encode())]],
+        )
+        msg_id = status_msg.id if status_msg else event.message_id
+        exp_state["task"] = asyncio.create_task(
+            run_user_export(
+                prof_key, acc_id, st_ue["source"], st_ue.get("source_title", ""),
+                tgt_val, tgt_title, event.chat_id, msg_id,
+            )
+        )
+        return
+
+    if cmd == "ue_stp":
+        stopped, _ = trigger_user_export_stop(prof_key, cb_uid)
+        if stopped:
+            await event.answer("🛑 থামানো হচ্ছে ও সংগৃহীত লিস্ট পাঠানো হচ্ছে...", alert=False)
+        else:
+            await event.answer("এই মুহূর্তে কোনো ইউজার সংগ্রহ চলছে না।", alert=True)
+        return
+
+    if cmd == "ue_can":
+        pending_user_exports.pop(cb_uid, None)
+        await event.answer("❌ বাতিল করা হয়েছে")
         await safe_edit_message(event, get_main_menu_text(prof_key), buttons=get_main_menu_buttons(prof_key, is_private=event.is_private))
         return
 
@@ -5120,6 +5790,8 @@ async def bot_callback_handler(event):
         if not event.is_private:
             await event.answer("ইনবক্সে গিয়ে লগইন করুন!", alert=True)
             return
+        pending_link_hunts.pop(cb_uid, None)
+        pending_user_exports.pop(cb_uid, None)
         await event.answer()
         await start_inbot_login_prompt(event.respond, event.sender_id, prof_key)
         return
@@ -5402,8 +6074,73 @@ async def bot_message_handler(event):
                 await event.reply(f"❌ পাসওয়ার্ড ভুল হয়েছে: <code>{h(e)}</code>\nআবার সঠিক পাসওয়ার্ড দিন:")
             return
 
-    # 1b. Handle active Link Hunter prompt (DM or group command reply)
+    # 1b. Handle active Member Username/Phone Export prompt ("👤 ইউজার নাম আনুন")
     hunt_sender_key = getattr(event, "sender_id", None) or event.chat_id
+    if hunt_sender_key in pending_user_exports:
+        msg_links = extract_telegram_links_from_message(event.message)
+        has_link_or_text = bool(raw_text or msg_links)
+        if event.is_private or has_link_or_text:
+            ue = pending_user_exports[hunt_sender_key]
+            u_prof_key = ue["prof_key"]
+            if raw_text == "❌ বাতিল করুন":
+                pending_user_exports.pop(hunt_sender_key, None)
+                await event.reply("❌ ইউজার লিস্ট সংগ্রহ বাতিল করা হয়েছে।", buttons=Button.clear())
+                await event.reply(get_main_menu_text(u_prof_key), buttons=get_main_menu_buttons(u_prof_key, event.is_private))
+                return
+
+            target_input = (
+                msg_links[0][1]
+                if msg_links
+                else (raw_text if re.fullmatch(r"-?\d{5,20}", raw_text) else None)
+            )
+            if not target_input:
+                await event.reply(
+                    "⚠️ অনুগ্রহ করে একটি বৈধ টেলিগ্রাম গ্রুপের লিংক, @username বা আইডি পাঠান (অথবা তালিকা থেকে চাপুন):",
+                    buttons=[[Button.inline("❌ বাতিল করুন", f"ue_can:{u_prof_key}".encode())]],
+                )
+                return
+
+            u_prof = get_profile(u_prof_key)
+            u_acc_id = u_prof.get("active_account_id")
+            if ue.get("step") == "WAIT_SOURCE":
+                resolved_val = int(target_input) if re.fullmatch(r"-?\d{5,20}", target_input) else target_input
+                s_title = str(resolved_val)
+                if u_acc_id and u_acc_id in user_clients:
+                    try:
+                        ent_s, _, _ = await resolve_chat_link_for_hunt(user_clients[u_acc_id], str(resolved_val), allow_join=False, acc_id=u_acc_id)
+                        if ent_s:
+                            resolved_val = normalize_peer_id(ent_s)
+                            s_title = getattr(ent_s, "title", None) or getattr(ent_s, "username", None) or str(resolved_val)
+                    except Exception:
+                        pass
+                ue["source"] = resolved_val
+                ue["source_title"] = s_title
+                ue["step"] = "WAIT_TARGET"
+                ue["created_at"] = time.monotonic()
+                await prompt_user_export_target(event.reply, hunt_sender_key, u_prof_key, page=0)
+                return
+
+            pending_user_exports.pop(hunt_sender_key, None)
+            exp_state = get_active_user_export(u_prof_key)
+            if exp_state.get("running"):
+                await event.reply("⚠️ ইতিমধ্যেই একটি ইউজার সংগ্রহ চলছে!", buttons=[[Button.inline("🛑 থামান", f"ue_stp:{u_prof_key}".encode())]])
+                return
+            tgt_val = int(target_input) if re.fullmatch(r"-?\d{5,20}", target_input) else target_input
+            status_msg = await event.reply(
+                f"👤 <b>ইউজারনেম ও নম্বর সংগ্রহ শুরু হচ্ছে...</b>\n"
+                f"📂 <b>সোর্স:</b> {h(ue.get('source_title', ''))}\n"
+                f"🎯 <b>টার্গেট:</b> {h(str(tgt_val))}",
+                buttons=[[Button.inline("🛑 থামান", f"ue_stp:{u_prof_key}".encode())]],
+            )
+            exp_state["task"] = asyncio.create_task(
+                run_user_export(
+                    u_prof_key, u_acc_id, ue["source"], ue.get("source_title", ""),
+                    tgt_val, str(tgt_val), event.chat_id, status_msg.id,
+                )
+            )
+            return
+
+    # 1c. Handle active Link Hunter prompt (DM or group command reply)
     if hunt_sender_key in pending_link_hunts:
         msg_links = extract_telegram_links_from_message(event.message)
         has_link_or_text = bool(raw_text or msg_links)
@@ -5567,6 +6304,10 @@ async def pending_login_reaper():
             hst = pending_link_hunts.get(uid)
             if hst and (now - hst.get("created_at", now) > 600):
                 pending_link_hunts.pop(uid, None)
+        for uid in list(pending_user_exports.keys()):
+            ust = pending_user_exports.get(uid)
+            if ust and (now - ust.get("created_at", now) > 600):
+                pending_user_exports.pop(uid, None)
 
 async def handle_health(reader, writer):
     try:
