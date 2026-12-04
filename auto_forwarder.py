@@ -145,9 +145,11 @@ def make_default_profile(owner_chat_id: int, account_id: int | None = None, seed
             "caption_mode": "original",
             "media_filter": "video_only",
             "auto_forward_enabled": True,
+            "auto_join_links": True,
             "duplicate_protection": True,
             "notify_on_forward": True,
             "seen_fingerprints": [],
+            "auto_joined_groups": [],
             "forwarded_count": 13,
             "notify_chat_id": owner_chat_id,
         }
@@ -160,9 +162,11 @@ def make_default_profile(owner_chat_id: int, account_id: int | None = None, seed
         "caption_mode": "original",
         "media_filter": "video_only",
         "auto_forward_enabled": True,
+        "auto_join_links": True,
         "duplicate_protection": True,
         "notify_on_forward": True,
         "seen_fingerprints": [],
+        "auto_joined_groups": [],
         "forwarded_count": 0,
         "notify_chat_id": owner_chat_id,
     }
@@ -212,9 +216,13 @@ def load_state() -> dict:
         prof.setdefault("caption_mode", "original")
         prof.setdefault("media_filter", "video_only")
         prof.setdefault("auto_forward_enabled", True)
+        prof.setdefault("auto_join_links", True)
         prof.setdefault("duplicate_protection", True)
         prof.setdefault("notify_on_forward", True)
         prof.setdefault("seen_fingerprints", [])
+        prof.setdefault("auto_joined_groups", [])
+        if not isinstance(prof["auto_joined_groups"], list):
+            prof["auto_joined_groups"] = []
         prof.setdefault("forwarded_count", 0)
         prof.setdefault("notify_chat_id", int(pk) if pk.lstrip("-").isdigit() else DEFAULT_OWNER_ID)
 
@@ -334,6 +342,11 @@ _TELETHON_FLOOD_BUCKETS = {
         "import_invite",
         "প্রাইভেট গ্রুপে জয়েন",
         "একটানা অনেকগুলো প্রাইভেট গ্রুপ/চ্যানেলে জয়েন করায় টেলিগ্রাম জয়েন রেট-লিমিট দিয়েছে",
+    ),
+    functions.channels.JoinChannelRequest.CONSTRUCTOR_ID: (
+        "join_channel",
+        "পাবলিক গ্রুপে জয়েন",
+        "একটানা অনেকগুলো পাবলিক গ্রুপ/চ্যানেলে জয়েন করায় টেলিগ্রাম জয়েন রেট-লিমিট দিয়েছে",
     ),
     functions.contacts.ResolveUsernameRequest.CONSTRUCTOR_ID: (
         "resolve_user",
@@ -1993,6 +2006,283 @@ def enqueue_incoming_video(src_client: TelegramClient, message, chat_id: int, so
     recent_dispatched[dedup_key] = now
     video_queue.put_nowait((src_client, message, chat_id, source_title, prof_key))
 
+# ==================== SOURCE AUTO LINK-JOINER (>50 VIDEOS) ====================
+
+auto_join_queue: asyncio.Queue = asyncio.Queue()
+auto_join_seen_links: dict[tuple[int, str], float] = {}
+auto_join_cooldown_until: dict[tuple[int, str], float] = {}
+
+def is_account_already_member(acc_id: int | None, ent, canon_key: str, prof: dict) -> bool:
+    if ent is not None and isinstance(ent, types.Channel):
+        if getattr(ent, "left", True) is False:
+            return True
+    pid = normalize_peer_id(ent) if ent is not None else 0
+    pcanon = to_canonical_id(pid) if pid else 0
+    if pcanon:
+        for d in dialog_caches.get(acc_id, {}).get("list", []) if acc_id else []:
+            if to_canonical_id(d.get("id", 0)) == pcanon:
+                return True
+        for s in prof.get("source_ids", []):
+            if to_canonical_id(s) == pcanon:
+                return True
+        for aj in prof.get("auto_joined_groups", []):
+            if to_canonical_id(aj.get("id", 0)) == pcanon:
+                return True
+    if canon_key:
+        for aj in prof.get("auto_joined_groups", []):
+            if aj.get("canon_key") == canon_key:
+                return True
+    return False
+
+def record_auto_joined_group(
+    prof_key: str,
+    peer_id: int,
+    title: str,
+    link_url: str,
+    canon_key: str,
+    videos: int,
+    source_title: str,
+    acc_id: int | None = None,
+    ent=None,
+) -> dict:
+    prof = get_profile(prof_key)
+    uname = getattr(ent, "username", None) if ent is not None else None
+    final_link = link_url or (f"https://t.me/{uname}" if uname else f"ID: {peer_id}")
+    if uname and (not final_link or final_link.startswith("tg://")):
+        final_link = f"https://t.me/{uname}"
+    clean_title = (str(title or peer_id)).strip()[:64] or str(peer_id)
+    entry = {
+        "id": int(peer_id),
+        "title": clean_title,
+        "link": final_link,
+        "canon_key": canon_key,
+        "videos": int(videos),
+        "source_title": str(source_title or "Source Group")[:48],
+        "joined_at": now_bst_str(),
+        "joined_ts": time.time(),
+    }
+    existing = prof.setdefault("auto_joined_groups", [])
+    canon_pid = to_canonical_id(peer_id)
+    prof["auto_joined_groups"] = [
+        entry,
+        *[x for x in existing if to_canonical_id(x.get("id", 0)) != canon_pid],
+    ][:200]
+    save_state()
+
+    if acc_id and acc_id in dialog_caches and isinstance(dialog_caches[acc_id].get("list"), list):
+        dlist = dialog_caches[acc_id]["list"]
+        if not any(to_canonical_id(d.get("id", 0)) == canon_pid for d in dlist):
+            is_ch = isinstance(ent, types.Channel) and not getattr(ent, "megagroup", False)
+            dlist.insert(0, {
+                "id": int(peer_id),
+                "title": clean_title,
+                "type": "চ্যানেল" if is_ch else "গ্রুপ",
+                "username": uname,
+                "source": "user",
+            })
+    return entry
+
+def enqueue_source_auto_join_links(
+    src_client: TelegramClient,
+    acc_id: int,
+    message,
+    chat_id: int,
+    source_title: str,
+    prof_key: str,
+) -> int:
+    links = extract_telegram_links_from_message(message)
+    if not links:
+        return 0
+    prof = get_profile(prof_key)
+    if not prof.get("auto_join_links", True):
+        return 0
+
+    now = time.monotonic()
+    if len(auto_join_seen_links) > 2000:
+        cutoff = now - 21600
+        for k in [k for k, t in auto_join_seen_links.items() if t < cutoff]:
+            auto_join_seen_links.pop(k, None)
+
+    src_canon_str = str(to_canonical_id(chat_id))
+    joined_keys = {aj.get("canon_key") for aj in prof.get("auto_joined_groups", []) if aj.get("canon_key")}
+    queued = 0
+    for ck, disp_url in links:
+        if ck in (f"cid:{src_canon_str}", f"peer:{chat_id}") or ck in joined_keys:
+            continue
+        seen_k = (acc_id or 0, ck)
+        prev_ts = auto_join_seen_links.get(seen_k)
+        if prev_ts is not None and (now - prev_ts < 21600):
+            continue
+        auto_join_seen_links[seen_k] = now
+        auto_join_queue.put_nowait((src_client, acc_id, prof_key, ck, disp_url, source_title, chat_id))
+        queued += 1
+    return queued
+
+async def process_auto_join_candidate(
+    uc: TelegramClient,
+    acc_id: int,
+    prof_key: str,
+    canon_key: str,
+    disp_url: str,
+    source_title: str,
+    src_chat_id: int = 0,
+) -> dict:
+    prof = get_profile(prof_key)
+    if not prof.get("auto_join_links", True):
+        return {"status": "disabled"}
+    if prof.get("active_account_id") != acc_id:
+        return {"status": "account_switched"}
+
+    is_invite = canon_key.startswith("inv:")
+    cd_scope = "invite" if is_invite else "public"
+    cd_until = auto_join_cooldown_until.get((acc_id, cd_scope), 0.0)
+    if cd_until > time.time():
+        return {"status": "cooldown", "wait": int(cd_until - time.time())}
+
+    ent = None
+    freshly_joined = False
+    status_note = "error"
+    for _ in range(2):
+        try:
+            ent, freshly_joined, status_note = await resolve_chat_link_for_hunt(
+                uc, canon_key, allow_join=is_invite, acc_id=acc_id
+            )
+            break
+        except FloodWaitError as fl:
+            if is_invite and getattr(fl, "_from_check_invite", False):
+                bkt, lbl, rsn = "check_invite", "প্রাইভেট ইনভাইট চেক", "সোর্স অটো-লিংক চেক করার সময় টেলিগ্রাম ইনভাইট-চেক রেট-লিমিট দিয়েছে"
+            elif is_invite:
+                bkt, lbl, rsn = "import_invite", "প্রাইভেট গ্রুপে জয়েন", "সোর্স অটো-লিংকে জয়েন করার সময় টেলিগ্রাম জয়েন রেট-লিমিট দিয়েছে"
+            elif canon_key.startswith("user:"):
+                bkt, lbl, rsn = "resolve_user", "পাবলিক ইউজারনেম/লিংক খোঁজা", "সোর্স অটো-লিংক যাচাইয়ের সময় টেলিগ্রাম রিজলভ লিমিট দিয়েছে"
+            else:
+                bkt, lbl, rsn = "resolve_chat", "গ্রুপ লিংক যাচাই", "সোর্স অটো-লিংক যাচাইয়ের সময় টেলিগ্রাম রেট-লিমিট দিয়েছে"
+            record_account_rate_limit(acc_id, bkt, fl.seconds, lbl, rsn, detail=disp_url)
+            if fl.seconds > 120:
+                auto_join_cooldown_until[(acc_id, cd_scope)] = time.time() + fl.seconds
+                return {"status": "flood", "seconds": fl.seconds}
+            await asyncio.sleep(fl.seconds + 2)
+
+    if status_note == "too_many_channels":
+        record_account_rate_limit(
+            acc_id, "too_many_channels", 0, "সর্বোচ্চ চ্যানেল জয়েন সীমা (~৫০০)",
+            "অ্যাকাউন্টের সর্বোচ্চ চ্যানেল সীমা পূর্ণ হওয়ায় অটো-জয়েন সাময়িক থেমেছে",
+            detail=disp_url, sticky=True,
+        )
+        return {"status": "too_many_channels"}
+    if not ent:
+        return {"status": status_note}
+
+    pid = normalize_peer_id(ent)
+    pcanon = to_canonical_id(pid)
+    if src_chat_id and pcanon == to_canonical_id(src_chat_id):
+        return {"status": "same_chat"}
+
+    if is_invite and not freshly_joined:
+        return {"status": "already_member"}
+    if not freshly_joined and is_account_already_member(acc_id, ent, canon_key, prof):
+        return {"status": "already_member"}
+
+    vid_total = 0
+    for _ in range(2):
+        try:
+            vid_total = await count_real_videos_in_chat(uc, ent, min_videos=AUTO_JOIN_MIN_VIDEOS)
+            break
+        except FloodWaitError as fl:
+            record_account_rate_limit(
+                acc_id, "video_count", fl.seconds, "ভিডিও গণনা / সার্চ",
+                "অটো-জয়েন ভিডিও সংখ্যা গণনার সময় টেলিগ্রাম সার্চ লিমিট দিয়েছে", detail=disp_url,
+            )
+            if fl.seconds > 120:
+                if freshly_joined:
+                    await leave_chat_silently(uc, ent)
+                return {"status": "flood", "seconds": fl.seconds}
+            await asyncio.sleep(fl.seconds + 2)
+
+    if vid_total < AUTO_JOIN_MIN_VIDEOS:
+        if freshly_joined:
+            await leave_chat_silently(uc, ent)
+        return {"status": "under_min", "videos": vid_total}
+
+    if not freshly_joined:
+        for _ in range(2):
+            try:
+                if isinstance(ent, types.Channel):
+                    await uc(functions.channels.JoinChannelRequest(ent))
+                    freshly_joined = True
+                break
+            except UserAlreadyParticipantError:
+                return {"status": "already_member"}
+            except FloodWaitError as fl:
+                record_account_rate_limit(
+                    acc_id, "join_channel", fl.seconds, "পাবলিক গ্রুপে জয়েন",
+                    "অটো পাবলিক গ্রুপে জয়েন করার সময় টেলিগ্রাম রেট-লিমিট দিয়েছে", detail=disp_url,
+                )
+                if fl.seconds > 120:
+                    auto_join_cooldown_until[(acc_id, "public")] = time.time() + fl.seconds
+                    return {"status": "flood", "seconds": fl.seconds}
+                await asyncio.sleep(fl.seconds + 2)
+            except tl_errors.InviteRequestSentError:
+                return {"status": "approval_required"}
+            except tl_errors.ChannelsTooMuchError as ctm:
+                classify_and_record_account_error(acc_id, ctm, detail=disp_url)
+                record_account_rate_limit(
+                    acc_id, "too_many_channels", 0, "সর্বোচ্চ চ্যানেল জয়েন সীমা (~৫০০)",
+                    "অ্যাকাউন্টের সর্বোচ্চ চ্যানেল সীমা পূর্ণ হওয়ায় জয়েন হয়নি",
+                    detail=disp_url, sticky=True,
+                )
+                return {"status": "too_many_channels"}
+            except Exception as j_err:
+                classify_and_record_account_error(acc_id, j_err, detail=disp_url)
+                logger.warning(f"🤖 [AutoJoin:{acc_id}] Join error for {disp_url}: {j_err}")
+                return {"status": "error"}
+
+    if not freshly_joined:
+        return {"status": "not_joined"}
+
+    title = getattr(ent, "title", None) or getattr(ent, "username", None) or disp_url
+    entry = record_auto_joined_group(
+        prof_key, pid, title, disp_url, canon_key, vid_total, source_title, acc_id=acc_id, ent=ent
+    )
+    logger.info(f"🆕 [AutoJoin:{prof_key}] Joined {entry['title']!r} ({vid_total} videos) from [{source_title}]")
+
+    if prof.get("notify_on_forward", True) and prof.get("notify_chat_id") and bot_client.is_connected():
+        try:
+            await bot_client.send_message(
+                prof["notify_chat_id"],
+                f"🆕 <b>সোর্স লিংক থেকে নতুন গ্রুপে অটো জয়েন!</b>\n\n"
+                f"📂 <b>গ্রুপ:</b> {h(entry['title'])}\n"
+                f"🎥 <b>মোট ভিডিও:</b> <code>{entry['videos']}</code> টি\n"
+                f"🔗 <b>লিংক:</b> {h(entry['link'])}\n"
+                f"📌 <b>সোর্স গ্রুপ:</b> {h(entry['source_title'])}",
+                buttons=[[Button.inline(f"🆕 নতুন জয়েন করা গ্রুপ ({len(prof['auto_joined_groups'])}টি)", f"aj_pg:{prof_key}:0".encode())]],
+                link_preview=False,
+            )
+        except Exception:
+            pass
+    return {"status": "joined", "entry": entry}
+
+async def auto_join_worker():
+    logger.info("🔗 Auto source link-joiner worker online.")
+    while True:
+        try:
+            item = await auto_join_queue.get()
+            if item is None:
+                break
+            src_client, acc_id, prof_key, canon_key, disp_url, source_title, src_chat_id = item
+            try:
+                await process_auto_join_candidate(
+                    src_client, acc_id, prof_key, canon_key, disp_url, source_title, src_chat_id=src_chat_id
+                )
+            except Exception as e:
+                logger.warning(f"AutoJoin candidate error ({disp_url}): {e}")
+            finally:
+                auto_join_queue.task_done()
+            await asyncio.sleep(2.2)
+        except Exception as e:
+            logger.error(f"Worker error in auto_join_worker: {e}")
+            await asyncio.sleep(2)
+
 # ==================== USERBOT EVENT REGISTRATION ====================
 
 def attach_userbot_listeners(client: TelegramClient, account_uid: int):
@@ -2005,16 +2295,23 @@ def attach_userbot_listeners(client: TelegramClient, account_uid: int):
         for prof_key, profile in list(app_state["profiles"].items()):
             if profile.get("active_account_id") != account_uid:
                 continue
-            if not profile.get("auto_forward_enabled", True):
-                continue
 
             active_canons = {to_canonical_id(sid) for sid in profile.get("source_ids", [])}
-            if canon_chat_id in active_canons and is_eligible_media(event.message, profile):
-                s_titles = profile.get("source_titles", {})
-                source_title = s_titles.get(str(event.chat_id), s_titles.get(str(canon_chat_id), "Source Group"))
+            if canon_chat_id not in active_canons:
+                continue
+
+            s_titles = profile.get("source_titles", {})
+            source_title = s_titles.get(str(event.chat_id), s_titles.get(str(canon_chat_id), "Source Group"))
+
+            if profile.get("auto_forward_enabled", True) and is_eligible_media(event.message, profile):
                 file_size = getattr(event.message.file, "size", 0) if event.message.file else 0
                 logger.info(f"🚨 [Acc:{account_uid}] New media in [{source_title}] ({format_size(file_size)}) -> Queue")
                 enqueue_incoming_video(client, event.message, event.chat_id, source_title, prof_key)
+
+            if profile.get("auto_join_links", True):
+                q_n = enqueue_source_auto_join_links(client, account_uid, event.message, event.chat_id, source_title, prof_key)
+                if q_n:
+                    logger.info(f"🔗 [Acc:{account_uid}] Queued {q_n} link(s) from [{source_title}] for >50 video auto-join")
 
 async def run_client_forever(client: TelegramClient, label: str):
     """Keeps Telethon client running 24/7 with automatic reconnect backoff"""
@@ -2800,6 +3097,7 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
 # ==================== LINK HUNTER (100+ VIDEO GROUP FINDER) ====================
 
 HUNT_MIN_VIDEOS = 50  # Minimum videos required (>= 50 videos)
+AUTO_JOIN_MIN_VIDEOS = 51  # Auto source link joiner: more than 50 videos (> 50)
 _RESERVED_TME_PATHS = {
     "addstickers", "addemoji", "addtheme", "share", "proxy", "socks", "iv",
     "setlanguage", "bg", "boost", "joinchat", "c", "s", "nft", "giftcode",
@@ -3053,7 +3351,7 @@ async def resolve_chat_link_for_hunt(
         return None, freshly_joined, "private"
     return ent, freshly_joined, "ok"
 
-async def count_real_videos_in_chat(uc: TelegramClient, ent) -> int:
+async def count_real_videos_in_chat(uc: TelegramClient, ent, min_videos: int = HUNT_MIN_VIDEOS) -> int:
     """Counts videos in a group/channel via VideoIndex and checks Document-videos if needed."""
     vid_count = 0
     try:
@@ -3064,10 +3362,10 @@ async def count_real_videos_in_chat(uc: TelegramClient, ent) -> int:
     except Exception:
         return 0
 
-    if vid_count >= HUNT_MIN_VIDEOS:
+    if vid_count >= min_videos:
         return vid_count
 
-    # Also check video files uploaded as documents if gallery count alone < HUNT_MIN_VIDEOS
+    # Also check video files uploaded as documents if gallery count alone < min_videos
     doc_tot = 0
     try:
         doc_probe = await uc.get_messages(ent, limit=1, filter=types.InputMessagesFilterDocument)
@@ -3077,7 +3375,7 @@ async def count_real_videos_in_chat(uc: TelegramClient, ent) -> int:
     except Exception:
         doc_tot = 0
 
-    if vid_count + doc_tot < HUNT_MIN_VIDEOS:
+    if vid_count + doc_tot < min_videos:
         return vid_count
 
     doc_vids = 0
@@ -3756,7 +4054,15 @@ def get_main_menu_buttons(prof_key: str, is_private: bool = True):
             Button.inline("🔄 ২০০টি সিঙ্ক", f"sync:{prof_key}:200".encode()),
             Button.inline("🔄 ৫০০টি সিঙ্ক", f"sync:{prof_key}:500".encode()),
         ],
-        [Button.inline("🔍 লিংক খুজা", f"hunt:{prof_key}".encode())],
+        [
+            Button.inline("🔍 লিংক খুজা", f"hunt:{prof_key}".encode()),
+            Button.inline(
+                f"🆕 নতুন জয়েন করা গ্রুপ ({len(profile.get('auto_joined_groups', []))}টি)"
+                if profile.get("auto_joined_groups")
+                else "🆕 নতুন জয়েন করা গ্রুপ",
+                f"aj_pg:{prof_key}:0".encode(),
+            ),
+        ],
         [Button.inline(
             f"⏳ রেট-লিমিট ({len(get_account_rate_limit_entries(acc_id)[0])}টি সক্রিয় 🔴)"
             if get_account_rate_limit_entries(acc_id)[0]
@@ -3780,6 +4086,7 @@ def get_settings_text(prof_key: str) -> str:
     c_mode = "আসল ক্যাপশন" if p.get("caption_mode") == "original" else "ক্লিন (মুছে ফেলা)"
     m_flt = "শুধুমাত্র ভিডিও" if p.get("media_filter") == "video_only" else "সব মিডিয়া (ভিডিও + ফটো)"
     auto_st = "🟢 চালু" if p.get("auto_forward_enabled", True) else "🔴 বন্ধ"
+    aj_st = "🟢 চালু" if p.get("auto_join_links", True) else "🔴 বন্ধ"
     dup_st = "🟢 সক্রিয়" if p.get("duplicate_protection", True) else "🔴 নিষ্ক্রিয়"
     ntf_st = "🟢 চালু" if p.get("notify_on_forward", True) else "🔴 বন্ধ"
 
@@ -3787,6 +4094,7 @@ def get_settings_text(prof_key: str) -> str:
         f"⚙️ <b>ফরোয়ার্ডার সেটিংস</b>\n\n"
         f"🛡️ <b>ডুপ্লিকেট ফিল্টার:</b> {dup_st}\n"
         f"⚡ <b>লাইভ অটো-ফরোয়ার্ড:</b> {auto_st}\n"
+        f"🔗 <b>সোর্স লিংক অটো-জয়েন (>৫০ ভিডিও):</b> {aj_st}\n"
         f"📝 <b>ক্যাপশন মোড:</b> {c_mode}\n"
         f"🎥 <b>মিডিয়া ফিল্টার:</b> {m_flt}\n"
         f"🔔 <b>লাইভ নোটিফিকেশন:</b> {ntf_st}"
@@ -3797,11 +4105,93 @@ def get_settings_buttons(prof_key: str):
     return [
         [Button.inline("🔴 ডুপ্লিকেট ফিল্টার বন্ধ করুন" if p.get("duplicate_protection", True) else "🟢 ডুপ্লিকেট ফিল্টার চালু করুন", f"tog:{prof_key}:dup".encode())],
         [Button.inline("🔴 অটো-ফরোয়ার্ড বন্ধ করুন" if p.get("auto_forward_enabled", True) else "🟢 অটো-ফরোয়ার্ড চালু করুন", f"tog:{prof_key}:auto".encode())],
+        [Button.inline("🔴 সোর্স অটো-জয়েন বন্ধ করুন" if p.get("auto_join_links", True) else "🟢 সোর্স অটো-জয়েন চালু করুন", f"tog:{prof_key}:ajl".encode())],
         [Button.inline("🧹 ক্লিন মোড (ক্যাপশন মুছুন)" if p.get("caption_mode") == "original" else "📄 আসল ক্যাপশন রাখুন", f"tog:{prof_key}:cap".encode())],
         [Button.inline("📁 সব মিডিয়া (ভিডিও+ফটো)" if p.get("media_filter") == "video_only" else "🎥 শুধুমাত্র ভিডিও", f"tog:{prof_key}:flt".encode())],
         [Button.inline("🔕 নোটিফিকেশন বন্ধ করুন" if p.get("notify_on_forward", True) else "🔔 নোটিফিকেশন চালু করুন", f"tog:{prof_key}:ntf".encode())],
         [Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
     ]
+
+def build_auto_joined_page_text_and_buttons(prof_key: str, page: int = 0) -> tuple[str, list]:
+    prof = get_profile(prof_key)
+    items = prof.get("auto_joined_groups", []) or []
+    aj_enabled = prof.get("auto_join_links", True)
+    aj_badge = "🟢 চালু" if aj_enabled else "🔴 বন্ধ"
+    acc_id = prof.get("active_account_id")
+    src_canons = {to_canonical_id(x) for x in prof.get("source_ids", [])}
+
+    per_page = 6
+    total_pages = max(1, (len(items) + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    slice_items = items[start : start + per_page]
+
+    lines = [
+        "🆕 <b>নতুন জয়েন করা গ্রুপসমূহ (>৫০ ভিডিও)</b>\n",
+        f"👤 <b>অ্যাকাউন্ট:</b> {get_account_badge(prof)}",
+        f"🔗 <b>অটো-লিংক জয়েন স্ট্যাটাস:</b> {aj_badge}",
+        f"📥 <b>নজরদারিতে থাকা সোর্স গ্রুপ:</b> <code>{len(prof.get('source_ids', []))}</code> টি",
+        f"✅ <b>মোট অটো-জয়েন করা গ্রুপ:</b> <code>{len(items)}</code> টি\n",
+    ]
+
+    if not acc_id or acc_id not in user_clients:
+        lines.append("⚠️ <i>অটো-জয়েন কাজ করার জন্য আপনার টেলিগ্রাম অ্যাকাউন্ট কানেক্ট করা থাকতে হবে।</i>\n")
+
+    btns = []
+    if not items:
+        lines.append(
+            "😔 এখনও বট কোনো নতুন গ্রুপে অটো জয়েন করেনি।\n\n"
+            "💡 আপনার সোর্স গ্রুপগুলোতে নতুন কোনো গ্রুপ/চ্যানেল লিংক আপলোড হলে "
+            "বট অটোমেটিক স্ক্যান করে ৫০টির বেশি ভিডিও থাকলে জয়েন হয়ে এখানে দেখাবে।"
+        )
+    else:
+        lines.append(f"📄 <b>পৃষ্ঠা {page + 1}/{total_pages}:</b>")
+        for idx_offset, it in enumerate(slice_items, start=start + 1):
+            gid = it.get("id", 0)
+            title = str(it.get("title") or gid)
+            vids = it.get("videos", 0)
+            link_url = it.get("link") or f"ID: {gid}"
+            src_t = it.get("source_title") or "Source Group"
+            j_at = it.get("joined_at") or ""
+            lines.append(
+                f"\n<b>{idx_offset}. {h(title)}</b> (🎥 <code>{vids}</code> টি ভিডিও)\n"
+                f"🔗 {h(link_url)}\n"
+                f"📌 সোর্স: <i>{h(src_t)}</i>" + (f" | 🕒 <code>{h(j_at)}</code>" if j_at else "")
+            )
+            in_src = bool(gid and to_canonical_id(gid) in src_canons)
+            if gid:
+                act_lbl = f"✅ সোর্স হিসেবে আছে: {title[:18]}" if in_src else f"➕ সোর্সে যোগ করুন: {title[:18]}"
+                btns.append([Button.inline(act_lbl, f"aj_src:{prof_key}:{gid}:{page}".encode())])
+
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(Button.inline("⬅️ পূর্ববর্তী", f"aj_pg:{prof_key}:{page - 1}".encode()))
+        nav.append(Button.inline(f"📄 {page + 1}/{total_pages}", b"noop"))
+        if page < total_pages - 1:
+            nav.append(Button.inline("পরবর্তী ➡️", f"aj_pg:{prof_key}:{page + 1}".encode()))
+        btns.append(nav)
+
+    ctrl_row = [
+        Button.inline(
+            "🔴 অটো-জয়েন বন্ধ করুন" if aj_enabled else "🟢 অটো-জয়েন চালু করুন",
+            f"aj_tog:{prof_key}:{page}".encode(),
+        ),
+        Button.inline("🔄 রিফ্রেশ", f"aj_pg:{prof_key}:{page}".encode()),
+    ]
+    btns.append(ctrl_row)
+    if items:
+        btns.append([Button.inline("🗑️ তালিকা পরিষ্কার করুন", f"aj_clr:{prof_key}".encode())])
+    btns.append([Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())])
+    return "\n".join(lines), btns
+
+async def render_auto_joined_page(event, prof_key: str, page: int = 0, toast: str | None = None):
+    try:
+        await event.answer(toast or "", alert=False)
+    except Exception:
+        pass
+    txt, btns = build_auto_joined_page_text_and_buttons(prof_key, page=page)
+    await safe_edit_message(event, txt, buttons=btns)
 
 # ==================== FAST PAGE RENDERERS ====================
 
@@ -4426,6 +4816,14 @@ async def bot_ratelimit_cmd_handler(event):
     txt, btns = build_rate_limit_text_and_buttons(prof_key, health_info=health_info)
     await event.reply(txt, buttons=btns)
 
+@bot_client.on(events.NewMessage(pattern=r"^/(joined|newgroups|autojoined)(?:@autforwbdbot)?$"))
+async def bot_joined_cmd_handler(event):
+    if event.out or not await is_operator_authorized(event):
+        return
+    prof_key, _ = await resolve_profile_key_from_chat(event)
+    txt, btns = build_auto_joined_page_text_and_buttons(prof_key, page=0)
+    await event.reply(txt, buttons=btns)
+
 # ==================== BOT CALLBACK HANDLER ====================
 
 @bot_client.on(events.CallbackQuery)
@@ -4579,6 +4977,53 @@ async def bot_callback_handler(event):
         await safe_edit_message(event, txt, buttons=btns)
         return
 
+    if cmd == "aj_pg":
+        pg = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        await render_auto_joined_page(event, prof_key, page=pg)
+        return
+
+    if cmd == "aj_tog":
+        pg = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        new_val = not profile.get("auto_join_links", True)
+        profile["auto_join_links"] = new_val
+        save_state()
+        toast = "🟢 সোর্স অটো-জয়েন চালু হয়েছে!" if new_val else "🔴 সোর্স অটো-জয়েন বন্ধ করা হয়েছে!"
+        await render_auto_joined_page(event, prof_key, page=pg, toast=toast)
+        return
+
+    if cmd == "aj_clr":
+        profile["auto_joined_groups"] = []
+        save_state()
+        await render_auto_joined_page(event, prof_key, page=0, toast="🗑️ নতুন জয়েন করা গ্রুপ তালিকা খালি করা হয়েছে!")
+        return
+
+    if cmd == "aj_src":
+        cid = int(parts[2])
+        pg = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        canon = to_canonical_id(cid)
+        src_ids = profile.get("source_ids", [])
+        src_titles = profile.get("source_titles", {})
+        existing = [x for x in src_ids if to_canonical_id(x) == canon]
+        if existing:
+            for ex in existing:
+                src_ids.remove(ex)
+                src_titles.pop(str(ex), None)
+            toast = "➖ সোর্স গ্রুপ থেকে বাদ দেওয়া হয়েছে!"
+        else:
+            title = str(cid)
+            for aj in profile.get("auto_joined_groups", []):
+                if to_canonical_id(aj.get("id", 0)) == canon and aj.get("title"):
+                    title = aj["title"]
+                    break
+            src_ids.append(cid)
+            src_titles[str(cid)] = title
+            toast = f"✅ {title[:18]} সোর্স হিসেবে যুক্ত!"
+        profile["source_ids"] = src_ids
+        profile["source_titles"] = src_titles
+        save_state()
+        await render_auto_joined_page(event, prof_key, page=pg, toast=toast)
+        return
+
     if cmd in ("hunt", "hl", "h_scan"):
         force_ref = (cmd == "h_scan")
         pg = int(parts[2]) if (cmd == "hl" and len(parts) > 2 and parts[2].isdigit()) else 0
@@ -4645,6 +5090,9 @@ async def bot_callback_handler(event):
         elif key == "flt":
             profile["media_filter"] = "all_media" if profile.get("media_filter", "video_only") == "video_only" else "video_only"
             await event.answer("🎥 মিডিয়া ফিল্টার পরিবর্তন হয়েছে!")
+        elif key == "ajl":
+            profile["auto_join_links"] = not profile.get("auto_join_links", True)
+            await event.answer("🔗 সোর্স অটো-জয়েন পরিবর্তন হয়েছে!")
         elif key == "ntf":
             profile["notify_on_forward"] = not profile.get("notify_on_forward", True)
             await event.answer("🔔 নোটিফিকেশন সেটিংস পরিবর্তন হয়েছে!")
@@ -5158,6 +5606,7 @@ async def main():
 
     asyncio.create_task(start_health_server())
     asyncio.create_task(video_forward_worker())
+    asyncio.create_task(auto_join_worker())
     asyncio.create_task(pending_login_reaper())
 
     # 1. Start default owner account from SESSION_STRING if provided
