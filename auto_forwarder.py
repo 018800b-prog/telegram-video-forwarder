@@ -4766,29 +4766,54 @@ async def safe_edit_message(event, text: str, buttons=None):
         except Exception:
             return None
 
-async def render_sources_page(event, prof_key: str, page: int, force_refresh: bool = False, toast: str | None = None):
+def select_all_source_groups(profile: dict, items: list[dict]) -> tuple[int, int, int]:
+    """Selects all non-target groups from items into profile['source_ids']. Returns (added, total_sources, skipped_targets)."""
+    src_ids = list(profile.get("source_ids", []))
+    src_titles = dict(profile.get("source_titles", {}))
+    src_canons = {to_canonical_id(x) for x in src_ids}
+    tgt_canons = {to_canonical_id(x) for x in profile.get("target_ids", [])}
+
+    added = 0
+    skipped_tgt = 0
+    for item in items:
+        cid = item.get("id")
+        if not cid:
+            continue
+        canon = to_canonical_id(cid)
+        if canon in tgt_canons:
+            skipped_tgt += 1
+            continue
+        title = str(item.get("title") or cid)
+        if canon not in src_canons:
+            src_ids.append(cid)
+            src_titles[str(cid)] = title
+            src_canons.add(canon)
+            added += 1
+        elif str(cid) in src_titles or str(cid) in [str(x) for x in src_ids]:
+            src_titles[str(cid)] = title
+
+    profile["source_ids"] = src_ids
+    profile["source_titles"] = src_titles
+    save_state()
+    return added, len(src_ids), skipped_tgt
+
+def deselect_all_source_groups(profile: dict) -> int:
+    """Clears all selected source groups from profile. Returns number cleared."""
+    old_cnt = len(profile.get("source_ids", []))
+    profile["source_ids"] = []
+    profile["source_titles"] = {}
+    save_state()
+    return old_cnt
+
+def build_sources_page_text_and_buttons(
+    prof_key: str,
+    all_items: list[dict],
+    scan_time: str,
+    page: int = 0,
+    is_private: bool = True,
+) -> tuple[str, list]:
     profile = get_profile(prof_key)
     acc_id = profile.get("active_account_id")
-
-    # Answer callback ONCE cleanly
-    if toast is not None:
-        try:
-            await event.answer(toast, alert=False)
-        except Exception:
-            pass
-    elif force_refresh:
-        try:
-            await event.answer("🔄 সব গ্রুপ ও চ্যানেল স্ক্যান হচ্ছে...", alert=False)
-        except Exception:
-            pass
-    else:
-        try:
-            await event.answer()
-        except Exception:
-            pass
-
-    all_items, scan_time = await scan_account_dialogs(acc_id, force_refresh=force_refresh)
-
     active_src_canons = {to_canonical_id(x) for x in profile.get("source_ids", [])}
     active_tgt_canons = {to_canonical_id(x) for x in profile.get("target_ids", [])}
 
@@ -4821,12 +4846,17 @@ async def render_sources_page(event, prof_key: str, page: int, force_refresh: bo
         buttons.append(nav)
 
     buttons.append([
+        Button.inline("✅ সব সিলেক্ট করুন", f"src_all:{prof_key}:{page}".encode()),
+        Button.inline("❌ সব ডিসিলেক্ট করুন", f"src_clr:{prof_key}:{page}".encode()),
+    ])
+
+    buttons.append([
         Button.inline("🔄 নতুন গ্রুপ স্ক্যান", f"scan_src:{prof_key}".encode()),
         Button.inline("🚀 সব ভিডিও সিঙ্ক", f"sync:{prof_key}:0".encode()),
     ])
 
     if not acc_id or acc_id not in user_clients:
-        if getattr(event, "is_private", True):
+        if is_private:
             buttons.append([Button.inline("📲 অ্যাকাউন্ট কানেক্ট করুন (সব গ্রুপ পান)", f"login:{prof_key}".encode())])
         else:
             buttons.append([Button.url("📲 ইনবক্সে অ্যাকাউন্ট কানেক্ট করুন", "https://t.me/autforwbdbot?start=login")])
@@ -4844,7 +4874,34 @@ async def render_sources_page(event, prof_key: str, page: int, force_refresh: bo
         f"📥 <b>সোর্স গ্রুপ ম্যানেজার ({len(active_src_canons)}টি নির্বাচিত)</b>\n"
         f"📊 <b>মোট গ্রুপ/চ্যানেল:</b> <code>{len(all_items)}</code> টি | 🕒 <b>স্ক্যান:</b> <code>{scan_time}</code>\n"
         f"{acc_hint}\n"
-        f"যেসব গ্রুপ থেকে ভিডিও আনতে চান, সেগুলোর নামের ওপর চাপ দিয়ে ✅ (অন) করুন:"
+        f"যেসব গ্রুপ থেকে ভিডিও আনতে চান, সেগুলোর নামের ওপর চাপ দিয়ে ✅ (অন) করুন বা নিচ থেকে এক ক্লিকে সব সিলেক্ট/ডিসিলেক্ট করুন:"
+    )
+    return text, buttons
+
+async def render_sources_page(event, prof_key: str, page: int, force_refresh: bool = False, toast: str | None = None):
+    profile = get_profile(prof_key)
+    acc_id = profile.get("active_account_id")
+
+    # Answer callback ONCE cleanly
+    if toast is not None:
+        try:
+            await event.answer(toast, alert=False)
+        except Exception:
+            pass
+    elif force_refresh:
+        try:
+            await event.answer("🔄 সব গ্রুপ ও চ্যানেল স্ক্যান হচ্ছে...", alert=False)
+        except Exception:
+            pass
+    else:
+        try:
+            await event.answer()
+        except Exception:
+            pass
+
+    all_items, scan_time = await scan_account_dialogs(acc_id, force_refresh=force_refresh)
+    text, buttons = build_sources_page_text_and_buttons(
+        prof_key, all_items, scan_time, page=page, is_private=getattr(event, "is_private", True)
     )
     await safe_edit_message(event, text, buttons)
 
@@ -5806,6 +5863,26 @@ async def bot_callback_handler(event):
 
     if cmd == "scan_src":
         await render_sources_page(event, prof_key, 0, force_refresh=True)
+        return
+
+    if cmd == "src_all":
+        pg = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        acc_id = profile.get("active_account_id")
+        all_items, _ = await scan_account_dialogs(acc_id, force_refresh=False)
+        _, total_src, skipped_tgt = select_all_source_groups(profile, all_items)
+        if total_src > 0:
+            skip_note = f" (টার্গেট {skipped_tgt}টি বাদে)" if skipped_tgt else ""
+            toast = f"✅ মোট {total_src}টি সোর্স গ্রুপ সিলেক্ট হয়েছে{skip_note}!"
+        else:
+            toast = "⚠️ সিলেক্ট করার মতো কোনো সোর্স গ্রুপ পাওয়া যায়নি!"
+        await render_sources_page(event, prof_key, pg, toast=toast)
+        return
+
+    if cmd == "src_clr":
+        pg = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        removed = deselect_all_source_groups(profile)
+        toast = f"❌ সব ({removed}টি) সোর্স ডিসিলেক্ট করা হয়েছে!" if removed else "ℹ️ কোনো সোর্স গ্রুপ সিলেক্ট করা নেই।"
+        await render_sources_page(event, prof_key, pg, toast=toast)
         return
 
     if cmd == "scan_tgt":
