@@ -146,10 +146,13 @@ def make_default_profile(owner_chat_id: int, account_id: int | None = None, seed
             "media_filter": "video_only",
             "auto_forward_enabled": True,
             "auto_join_links": True,
+            "auto_remove_banned": True,
+            "auto_mute_joined": True,
             "duplicate_protection": True,
             "notify_on_forward": True,
             "seen_fingerprints": [],
             "auto_joined_groups": [],
+            "removed_banned_logs": [],
             "forwarded_count": 13,
             "notify_chat_id": owner_chat_id,
         }
@@ -163,10 +166,13 @@ def make_default_profile(owner_chat_id: int, account_id: int | None = None, seed
         "media_filter": "video_only",
         "auto_forward_enabled": True,
         "auto_join_links": True,
+        "auto_remove_banned": True,
+        "auto_mute_joined": True,
         "duplicate_protection": True,
         "notify_on_forward": True,
         "seen_fingerprints": [],
         "auto_joined_groups": [],
+        "removed_banned_logs": [],
         "forwarded_count": 0,
         "notify_chat_id": owner_chat_id,
     }
@@ -217,12 +223,17 @@ def load_state() -> dict:
         prof.setdefault("media_filter", "video_only")
         prof.setdefault("auto_forward_enabled", True)
         prof.setdefault("auto_join_links", True)
+        prof.setdefault("auto_remove_banned", True)
+        prof.setdefault("auto_mute_joined", True)
         prof.setdefault("duplicate_protection", True)
         prof.setdefault("notify_on_forward", True)
         prof.setdefault("seen_fingerprints", [])
         prof.setdefault("auto_joined_groups", [])
         if not isinstance(prof["auto_joined_groups"], list):
             prof["auto_joined_groups"] = []
+        prof.setdefault("removed_banned_logs", [])
+        if not isinstance(prof["removed_banned_logs"], list):
+            prof["removed_banned_logs"] = []
         prof.setdefault("forwarded_count", 0)
         prof.setdefault("notify_chat_id", int(pk) if pk.lstrip("-").isdigit() else DEFAULT_OWNER_ID)
 
@@ -318,6 +329,9 @@ active_link_hunts: dict[str, dict] = {}
 # Pending & active Member Username/Phone Exports ("👤 ইউজার নাম আনুন")
 pending_user_exports: dict[int, dict] = {}
 active_user_exports: dict[str, dict] = {}
+# Deferred leave retries for <51 video chats & active mute/cleanup tasks
+pending_leave_chats: list[tuple[int | None, object, str]] = []
+active_bulk_tools: dict[str, dict] = {}
 # Per-profile active bulk sync tracking
 active_syncs: dict[str, dict] = {}
 # Deduplicate dual delivery when both Userbot & Bot see the same source post
@@ -1218,6 +1232,463 @@ def build_video_attributes(message, downloaded_path: Path | None = None):
         attrs.append(types.DocumentAttributeFilename(file_name=downloaded_path.name))
     return attrs or None, (final_w, final_h)
 
+# ==================== LEAVE RETRY, BANNED AUTO-CLEANER & BULK MUTE ====================
+
+async def mute_single_chat(uc: TelegramClient, ent, mute: bool = True) -> bool:
+    """Applies mute/unmute notification settings cleanly to a single Telegram chat/channel."""
+    if uc is None or ent is None:
+        return False
+    mute_dt = datetime(2038, 1, 1, tzinfo=timezone.utc) if mute else datetime.fromtimestamp(0, tz=timezone.utc)
+    settings = types.InputPeerNotifySettings(silent=bool(mute), mute_until=mute_dt)
+    try:
+        peer = await uc.get_input_entity(ent) if not isinstance(ent, (types.InputNotifyPeer, types.InputPeerChannel, types.InputPeerChat)) else ent
+        await uc(functions.account.UpdateNotifySettingsRequest(
+            peer=types.InputNotifyPeer(peer=peer),
+            settings=settings,
+        ))
+        return True
+    except FloodWaitError:
+        raise
+    except Exception as e:
+        logger.debug(f"mute_single_chat warning ({mute}): {e}")
+        return False
+
+async def leave_chat_verified(
+    uc: TelegramClient,
+    ent,
+    acc_id: int | None = None,
+    label: str = "",
+    defer_on_fail: bool = True,
+) -> bool:
+    """
+    Leaves a Telegram group/channel reliably with retries, InputEntity fallback,
+    FloodWait handling, dialog cache cleanup, and deferred retry queue if transient failures occur.
+    """
+    if uc is None or ent is None:
+        return False
+
+    pid = normalize_peer_id(ent)
+    target = ent
+    left_ok = False
+    for attempt in range(3):
+        try:
+            if isinstance(target, types.Chat) and not getattr(target, "migrated_to", None):
+                await uc(functions.messages.DeleteChatUserRequest(target.id, types.InputUserSelf(), revoke_history=True))
+            else:
+                if getattr(target, "min", False) or attempt > 0:
+                    try:
+                        target = await uc.get_input_entity(pid or target)
+                    except Exception:
+                        pass
+                await uc(functions.channels.LeaveChannelRequest(target))
+            left_ok = True
+            break
+        except tl_errors.UserNotParticipantError:
+            left_ok = True
+            break
+        except (tl_errors.ChannelPrivateError, tl_errors.ChannelInvalidError, tl_errors.ChatIdInvalidError, tl_errors.ChatForbiddenError if hasattr(tl_errors, "ChatForbiddenError") else tl_errors.ChannelPrivateError):
+            left_ok = True
+            break
+        except FloodWaitError as fl:
+            if fl.seconds <= 45:
+                await asyncio.sleep(fl.seconds + 1)
+                continue
+            record_account_rate_limit(
+                acc_id, "leave_chat", fl.seconds, "গ্রুপ থেকে লিভ নেওয়া",
+                "অনেকগুলো অপ্রয়োজনীয় গ্রুপ ছাড়ায় টেলিগ্রাম সাময়িক বিরতি দিয়েছে", detail=label,
+            )
+            break
+        except Exception as e:
+            err_s = str(e).upper()
+            if "USER_NOT_PARTICIPANT" in err_s or "CHANNEL_PRIVATE" in err_s or "CHAT_ID_INVALID" in err_s:
+                left_ok = True
+                break
+            if attempt < 2:
+                await asyncio.sleep(1.5 * (attempt + 1))
+                continue
+            logger.warning(f"🚪 Leave failed after 3 tries for {label or pid}: {e}")
+
+    if pid and acc_id and acc_id in dialog_caches and isinstance(dialog_caches[acc_id].get("list"), list):
+        pcanon = to_canonical_id(pid)
+        dialog_caches[acc_id]["list"] = [
+            d for d in dialog_caches[acc_id]["list"]
+            if to_canonical_id(d.get("id", 0)) != pcanon
+        ]
+        entity_caches.pop((f"u_{acc_id}", pid), None)
+        entity_caches.pop((f"u_{acc_id}", pcanon), None)
+
+    if not left_ok and defer_on_fail and pid:
+        already_queued = any(to_canonical_id(normalize_peer_id(x[1])) == to_canonical_id(pid) for x in pending_leave_chats)
+        if not already_queued and len(pending_leave_chats) < 200:
+            pending_leave_chats.append((acc_id, pid, label or str(pid)))
+    return left_ok
+
+_BANNED_ERROR_TOKENS = (
+    "CHANNEL_PRIVATE",
+    "CHANNEL_INVALID",
+    "CHAT_RESTRICTED",
+    "USER_BANNED_IN_CHANNEL",
+    "CHAT_ID_INVALID",
+    "CHANNEL_BANNED",
+)
+
+def is_banned_or_dead_error(exc: Exception, *, for_target: bool = False) -> str | None:
+    """Returns a Bengali reason string if exc indicates the group/channel itself is banned, dead, or kicked."""
+    ename = type(exc).__name__
+    sup = str(exc).upper()
+    if ename == "ChannelPrivateError" or "CHANNEL_PRIVATE" in sup:
+        return "গ্রুপ/চ্যানেল ব্যানড অথবা প্রাইভেট অ্যাক্সেস বাতিল"
+    if ename == "ChannelInvalidError" or "CHANNEL_INVALID" in sup:
+        return "গ্রুপ/চ্যানেল অকার্যকর বা ডিলিটেড"
+    if ename == "ChatRestrictedError" or "CHAT_RESTRICTED" in sup:
+        return "টেলিগ্রাম কর্তৃক গ্রুপটি ব্যান/রেস্ট্রিক্টেড হয়েছে"
+    if ename == "UserBannedInChannelError" or "USER_BANNED_IN_CHANNEL" in sup:
+        return "এই গ্রুপে অ্যাকাউন্টটিকে ব্যান করা হয়েছে"
+    if ename == "ChatIdInvalidError" or "CHAT_ID_INVALID" in sup:
+        return "গ্রুপ আইডি অবৈধ বা বিলুপ্ত"
+    if for_target and (ename == "ChatWriteForbiddenError" or "CHAT_WRITE_FORBIDDEN" in sup):
+        return None  # Don't auto-delete just because non-admin can't post
+    if any(tok in sup for tok in _BANNED_ERROR_TOKENS):
+        return f"গ্রুপ অকার্যকর ({ename})"
+    return None
+
+def is_banned_entity(ent) -> str | None:
+    if ent is None:
+        return None
+    if getattr(ent, "deactivated", False):
+        return "গ্রুপ ডিঅ্যাক্টিভেটেড বা ব্যানড"
+    tname = type(ent).__name__
+    if tname.endswith("Forbidden"):
+        return f"গ্রুপ নিষিদ্ধ/ব্যানড ({tname})"
+    if getattr(ent, "left", False):
+        return "অ্যাকাউন্ট গ্রুপ থেকে কিক/বের হয়েছে"
+    return None
+
+async def purge_banned_chat_from_state(
+    chat_id: int,
+    reason: str,
+    acc_id: int | None = None,
+    client=None,
+    prof_key: str | None = None,
+    try_leave: bool = True,
+    notify: bool = True,
+) -> list[str]:
+    """Removes a confirmed banned/dead chat from source, target, auto-joined & cache lists automatically."""
+    if not chat_id:
+        return []
+    canon = to_canonical_id(chat_id)
+    changed_profiles: list[str] = []
+    removed_titles: list[str] = []
+
+    target_keys = [str(prof_key)] if prof_key else list(app_state.get("profiles", {}).keys())
+    for pk in target_keys:
+        prof = app_state["profiles"].get(pk)
+        if not prof or not prof.get("auto_remove_banned", True):
+            continue
+        if acc_id and prof.get("active_account_id") and prof.get("active_account_id") != acc_id:
+            continue
+
+        hit_title = None
+        new_srcs = []
+        for sid in prof.get("source_ids", []):
+            if to_canonical_id(sid) == canon:
+                hit_title = hit_title or prof.get("source_titles", {}).pop(str(sid), None)
+            else:
+                new_srcs.append(sid)
+
+        new_tgts = []
+        for tid in prof.get("target_ids", []):
+            if to_canonical_id(tid) == canon:
+                hit_title = hit_title or prof.get("target_titles", {}).pop(str(tid), None)
+            else:
+                new_tgts.append(tid)
+
+        old_aj = prof.get("auto_joined_groups", []) or []
+        new_aj = []
+        for aj in old_aj:
+            if to_canonical_id(aj.get("id", 0)) == canon:
+                hit_title = hit_title or aj.get("title")
+            else:
+                new_aj.append(aj)
+
+        removed_any = (
+            len(new_srcs) != len(prof.get("source_ids", []))
+            or len(new_tgts) != len(prof.get("target_ids", []))
+            or len(new_aj) != len(old_aj)
+        )
+        if removed_any:
+            prof["source_ids"] = new_srcs
+            prof["target_ids"] = new_tgts
+            prof["auto_joined_groups"] = new_aj
+            disp_t = hit_title or str(chat_id)
+            removed_titles.append(disp_t)
+            logs = prof.setdefault("removed_banned_logs", [])
+            logs.insert(0, {
+                "id": int(chat_id),
+                "title": str(disp_t)[:64],
+                "reason": str(reason)[:100],
+                "removed_at": now_bst_str(),
+            })
+            prof["removed_banned_logs"] = logs[:50]
+            changed_profiles.append(pk)
+
+    for b_k in list(app_state.get("bot_known_chats", {}).keys()):
+        b_v = app_state["bot_known_chats"].get(b_k, {})
+        if to_canonical_id(b_v.get("id", 0)) == canon:
+            app_state["bot_known_chats"].pop(b_k, None)
+
+    if acc_id:
+        for ck_k in list(entity_caches.keys()):
+            if ck_k[0] == f"u_{acc_id}" and to_canonical_id(ck_k[1] if isinstance(ck_k[1], int) else 0) == canon:
+                entity_caches.pop(ck_k, None)
+        if acc_id in dialog_caches and isinstance(dialog_caches[acc_id].get("list"), list):
+            dialog_caches[acc_id]["list"] = [
+                d for d in dialog_caches[acc_id]["list"]
+                if to_canonical_id(d.get("id", 0)) != canon
+            ]
+
+    if changed_profiles:
+        save_state()
+        logger.info(f"🗑️ [AutoRemoveBanned] Removed chat {chat_id} ({reason}) from profiles {changed_profiles}")
+
+        if notify and bot_client.is_connected():
+            title_show = removed_titles[0] if removed_titles else str(chat_id)
+            for pk in changed_profiles:
+                pr = app_state["profiles"].get(pk, {})
+                ncid = pr.get("notify_chat_id")
+                if ncid and pr.get("notify_on_forward", True):
+                    try:
+                        await bot_client.send_message(
+                            ncid,
+                            f"🗑️ <b>ব্যান/নষ্ট হওয়া গ্রুপ অটো ডিলিট হয়েছে!</b>\n\n"
+                            f"📂 <b>গ্রুপ:</b> {h(title_show)} (<code>{chat_id}</code>)\n"
+                            f"⚠️ <b>কারণ:</b> {h(reason)}",
+                        )
+                    except Exception:
+                        pass
+
+    if try_leave and client is not None and changed_profiles:
+        await leave_chat_verified(client, chat_id, acc_id=acc_id, label=str(chat_id), defer_on_fail=False)
+    return changed_profiles
+
+async def probe_and_cleanup_if_banned(
+    client, chat_id: int, acc_id: int | None = None, prof_key: str | None = None, reason_hint: str = ""
+) -> bool:
+    """Verifies directly with Telegram whether chat_id is genuinely banned/dead before auto-deleting."""
+    if client is None or not chat_id:
+        return False
+    try:
+        ent = await client.get_entity(chat_id)
+        if getattr(ent, "migrated_to", None):
+            ent = await client.get_entity(ent.migrated_to)
+        ban_r = is_banned_entity(ent)
+        if ban_r:
+            await purge_banned_chat_from_state(chat_id, ban_r, acc_id=acc_id, client=client, prof_key=prof_key)
+            return True
+        return False
+    except FloodWaitError:
+        return False
+    except Exception as e:
+        ban_r = is_banned_or_dead_error(e)
+        if ban_r:
+            await purge_banned_chat_from_state(chat_id, ban_r, acc_id=acc_id, client=client, prof_key=prof_key)
+            return True
+        return False
+
+async def scan_and_remove_banned_chats_for_profile(prof_key: str) -> dict:
+    """Scans all configured source, target & auto-joined chats in profile and removes banned/dead ones."""
+    prof = get_profile(prof_key)
+    acc_id = prof.get("active_account_id")
+    uc = user_clients.get(acc_id) if (acc_id and acc_id in user_clients) else None
+    client = uc or (bot_client if bot_client.is_connected() else None)
+    if client is None:
+        return {"checked": 0, "removed": []}
+
+    candidates: list[tuple[int, str]] = []
+    seen_c: set[int] = set()
+    for cid in list(prof.get("source_ids", [])) + list(prof.get("target_ids", [])):
+        c = to_canonical_id(cid)
+        if c not in seen_c:
+            seen_c.add(c)
+            t = prof.get("source_titles", {}).get(str(cid)) or prof.get("target_titles", {}).get(str(cid)) or str(cid)
+            candidates.append((cid, t))
+    for aj in list(prof.get("auto_joined_groups", [])):
+        cid = aj.get("id")
+        if cid:
+            c = to_canonical_id(cid)
+            if c not in seen_c:
+                seen_c.add(c)
+                candidates.append((cid, aj.get("title", str(cid))))
+
+    removed: list[dict] = []
+    for cid, title in candidates:
+        try:
+            ent = await client.get_entity(cid)
+            ban_r = is_banned_entity(ent)
+            if ban_r:
+                await purge_banned_chat_from_state(cid, ban_r, acc_id=acc_id if client is uc else None, client=client, prof_key=prof_key, notify=False)
+                removed.append({"id": cid, "title": title, "reason": ban_r})
+        except FloodWaitError:
+            break
+        except Exception as e:
+            ban_r = is_banned_or_dead_error(e)
+            if ban_r:
+                await purge_banned_chat_from_state(cid, ban_r, acc_id=acc_id if client is uc else None, client=client, prof_key=prof_key, notify=False)
+                removed.append({"id": cid, "title": title, "reason": ban_r})
+        await asyncio.sleep(0.12)
+
+    return {"checked": len(candidates), "removed": removed}
+
+async def apply_mute_all_groups(uc: TelegramClient, acc_id: int | None, mute: bool, progress_cb=None) -> dict:
+    """Mutes or unmutes ALL joined Telegram groups & channels using global + per-dialog overrides."""
+    if uc is None:
+        return {"ok": False, "error": "অ্যাকাউন্ট কানেক্ট করা নেই", "updated": 0, "scanned": 0}
+
+    mute_dt = datetime(2038, 1, 1, tzinfo=timezone.utc) if mute else datetime.fromtimestamp(0, tz=timezone.utc)
+    settings = types.InputPeerNotifySettings(silent=bool(mute), mute_until=mute_dt)
+
+    # Step 1: Apply global Telegram notification setting for all groups & channels
+    for peer_scope in (types.InputNotifyChats(), types.InputNotifyBroadcasts()):
+        for _ in range(2):
+            try:
+                await uc(functions.account.UpdateNotifySettingsRequest(peer=peer_scope, settings=settings))
+                break
+            except FloodWaitError as fl:
+                record_account_rate_limit(
+                    acc_id, "mute_all", fl.seconds, "গ্রুপ মিউট/আনমিউট",
+                    "গ্রুপ নোটিফিকেশন সেটিংস পরিবর্তনের সময় টেলিগ্রাম সাময়িক বিরতি দিয়েছে",
+                )
+                if fl.seconds <= 45:
+                    await asyncio.sleep(fl.seconds + 1)
+                else:
+                    return {"ok": False, "error": f"রেট-লিমিট ({fl.seconds}s)", "updated": 0, "scanned": 0}
+            except Exception as ge:
+                logger.debug(f"Global notify update warning ({type(peer_scope).__name__}): {ge}")
+                break
+
+    # Step 2: Override any per-chat exceptions across joined groups & channels
+    updated = 0
+    scanned = 0
+    errors = 0
+    now_ts = time.time()
+
+    dialogs_source = []
+    if hasattr(uc, "iter_dialogs"):
+        try:
+            async for d in uc.iter_dialogs(limit=None):
+                dialogs_source.append(d)
+        except Exception as de:
+            logger.debug(f"iter_dialogs fallback during mute_all: {de}")
+
+    if dialogs_source:
+        for d in dialogs_source:
+            ent = getattr(d, "entity", None)
+            if ent is None or not (getattr(d, "is_group", False) or getattr(d, "is_channel", False)):
+                continue
+            if is_banned_entity(ent):
+                continue
+            scanned += 1
+            ns = getattr(getattr(d, "dialog", None), "notify_settings", None)
+            mu = getattr(ns, "mute_until", None)
+            cur_muted = bool(getattr(ns, "silent", False)) or (
+                (mu.timestamp() > now_ts) if isinstance(mu, datetime) else (isinstance(mu, (int, float)) and mu > now_ts)
+            )
+            if mute == cur_muted and ns is not None:
+                continue
+            try:
+                if await mute_single_chat(uc, ent, mute=mute):
+                    updated += 1
+            except FloodWaitError as fl:
+                record_account_rate_limit(
+                    acc_id, "mute_all", fl.seconds, "গ্রুপ মিউট/আনমিউট",
+                    "একসাথে অনেক গ্রুপের নোটিফিকেশন পরিবর্তন করায় সাময়িক বিরতি দিয়েছে",
+                )
+                if fl.seconds <= 60:
+                    await asyncio.sleep(fl.seconds + 1)
+                    try:
+                        if await mute_single_chat(uc, ent, mute=mute):
+                            updated += 1
+                    except Exception:
+                        errors += 1
+                else:
+                    errors += 1
+                    break
+            if progress_cb and scanned % 25 == 0:
+                await progress_cb(scanned, updated)
+            await asyncio.sleep(0.08)
+    elif acc_id and dialog_caches.get(acc_id, {}).get("list"):
+        for item in dialog_caches[acc_id]["list"]:
+            scanned += 1
+            try:
+                ent = await get_entity_safe(uc, item["id"], f"u_{acc_id}")
+                if ent and await mute_single_chat(uc, ent, mute=mute):
+                    updated += 1
+            except FloodWaitError:
+                errors += 1
+                break
+
+    return {"ok": True, "updated": updated, "scanned": scanned, "errors": errors, "mode": "mute" if mute else "unmute"}
+
+async def leave_zero_video_groups_for_profile(prof_key: str, acc_id: int | None, uc: TelegramClient) -> dict:
+    """Finds joined groups/channels with 0 real videos (excluding configured Targets) and leaves them cleanly."""
+    prof = get_profile(prof_key)
+    tgt_canons = {to_canonical_id(x) for x in prof.get("target_ids", [])}
+    items, _ = await scan_account_dialogs(acc_id, force_refresh=False)
+
+    checked = 0
+    left_list: list[dict] = []
+    for item in items:
+        cid = item.get("id")
+        if not cid or to_canonical_id(cid) in tgt_canons:
+            continue
+        ent = await get_entity_safe(uc, cid, f"u_{acc_id}")
+        if ent is None:
+            continue
+        checked += 1
+        try:
+            vid_tot = await count_real_videos_in_chat(uc, ent, min_videos=1)
+        except FloodWaitError:
+            break
+        if vid_tot == 0:
+            ok = await leave_chat_verified(uc, ent, acc_id=acc_id, label=item.get("title", str(cid)))
+            if ok:
+                canon = to_canonical_id(cid)
+                prof["source_ids"] = [s for s in prof.get("source_ids", []) if to_canonical_id(s) != canon]
+                prof["source_titles"].pop(str(cid), None)
+                prof["auto_joined_groups"] = [aj for aj in prof.get("auto_joined_groups", []) if to_canonical_id(aj.get("id", 0)) != canon]
+                left_list.append({"id": cid, "title": item.get("title", str(cid))})
+        await asyncio.sleep(0.25)
+
+    if left_list:
+        save_state()
+    return {"checked": checked, "left": left_list}
+
+async def maintenance_cleanup_worker():
+    """Retries deferred zero-video chat leaves and periodically sweeps banned groups safely."""
+    last_ban_sweep = 0.0
+    while True:
+        await asyncio.sleep(30)
+        # 1. Process any deferred <51/0-video leaves
+        if pending_leave_chats:
+            batch = list(pending_leave_chats)
+            pending_leave_chats.clear()
+            for acc_id, target, lbl in batch:
+                uc = user_clients.get(acc_id) if acc_id else None
+                if uc and uc.is_connected():
+                    await leave_chat_verified(uc, target, acc_id=acc_id, label=lbl, defer_on_fail=False)
+
+        # 2. Periodic 30-min banned group sweep across active profiles with auto_remove_banned=True
+        now_m = time.monotonic()
+        if now_m - last_ban_sweep >= 1800:
+            last_ban_sweep = now_m
+            for pk in list(app_state.get("profiles", {}).keys()):
+                prof = app_state["profiles"].get(pk, {})
+                if prof.get("auto_remove_banned", True):
+                    try:
+                        await scan_and_remove_banned_chats_for_profile(pk)
+                    except Exception as e:
+                        logger.debug(f"Periodic banned cleanup warning ({pk}): {e}")
+
 # ==================== ENTITY & DIALOG RESOLUTION ====================
 
 async def get_entity_safe(client: TelegramClient, chat_id: int, client_key: str = "default"):
@@ -1271,13 +1742,16 @@ async def scan_account_dialogs(account_id: int | None, force_refresh: bool = Fal
                     scanned_items = []
                     seen_canon = set()
 
+                    banned_or_left_ids: list[tuple[int, str]] = []
                     for is_arch in (False, True):
                         try:
                             async for d in client.iter_dialogs(limit=None, archived=is_arch):
                                 ent = d.entity
-                                if getattr(ent, "deactivated", False) or getattr(ent, "left", False):
-                                    continue
-                                if type(ent).__name__.endswith("Forbidden"):
+                                if getattr(ent, "deactivated", False) or type(ent).__name__.endswith("Forbidden") or getattr(ent, "left", False):
+                                    bad_pid = normalize_peer_id(ent, d.id)
+                                    bad_reason = is_banned_entity(ent) or "গ্রুপ ব্যানড বা বের হয়ে যাওয়া হয়েছে"
+                                    if bad_pid:
+                                        banned_or_left_ids.append((bad_pid, bad_reason))
                                     continue
                                 if d.is_channel or d.is_group:
                                     pid = normalize_peer_id(ent, d.id)
@@ -1303,6 +1777,11 @@ async def scan_account_dialogs(account_id: int | None, force_refresh: bool = Fal
                     cache["last_fetched"] = time.monotonic()
                     cache["last_scan"] = now_bst_str()
                     logger.info(f"⚡ Cached {len(scanned_items)} dialogs for account {account_id}.")
+                    for bad_pid, bad_reason in banned_or_left_ids:
+                        if to_canonical_id(bad_pid) not in seen_canon:
+                            await purge_banned_chat_from_state(
+                                bad_pid, bad_reason, acc_id=account_id, client=client, try_leave=False, notify=False
+                            )
 
         for item in cache["list"]:
             merged[to_canonical_id(item["id"])] = item
@@ -1931,9 +2410,13 @@ async def distribute_video(
                     return target_title
             except (ChatWriteForbiddenError, ChannelPrivateError, PeerIdInvalidError) as perm_err:
                 logger.warning(f"{u_key} cannot write to {target_title} ({type(perm_err).__name__}), trying next client...")
+                if profile.get("auto_remove_banned", True) and u_client is user_clients.get(profile.get("active_account_id")) and is_banned_or_dead_error(perm_err, for_target=True):
+                    await probe_and_cleanup_if_banned(u_client, tgt_id, acc_id=profile.get("active_account_id"), prof_key=prof_key)
                 continue
             except Exception as up_err:
                 classify_and_record_account_error(_resolve_client_uid(u_client), up_err, detail=target_title)
+                if profile.get("auto_remove_banned", True) and u_client is user_clients.get(profile.get("active_account_id")) and is_banned_or_dead_error(up_err, for_target=True):
+                    await probe_and_cleanup_if_banned(u_client, tgt_id, acc_id=profile.get("active_account_id"), prof_key=prof_key)
                 logger.error(f"Fallback upload error to {target_title} on {u_key}: {up_err}")
         return None
 
@@ -2149,126 +2632,135 @@ async def process_auto_join_candidate(
 
     ent = None
     freshly_joined = False
+    kept_joined = False
     status_note = "error"
-    for _ in range(2):
-        try:
-            ent, freshly_joined, status_note = await resolve_chat_link_for_hunt(
-                uc, canon_key, allow_join=is_invite, acc_id=acc_id
-            )
-            break
-        except FloodWaitError as fl:
-            if is_invite and getattr(fl, "_from_check_invite", False):
-                bkt, lbl, rsn = "check_invite", "প্রাইভেট ইনভাইট চেক", "সোর্স অটো-লিংক চেক করার সময় টেলিগ্রাম ইনভাইট-চেক রেট-লিমিট দিয়েছে"
-            elif is_invite:
-                bkt, lbl, rsn = "import_invite", "প্রাইভেট গ্রুপে জয়েন", "সোর্স অটো-লিংকে জয়েন করার সময় টেলিগ্রাম জয়েন রেট-লিমিট দিয়েছে"
-            elif canon_key.startswith("user:"):
-                bkt, lbl, rsn = "resolve_user", "পাবলিক ইউজারনেম/লিংক খোঁজা", "সোর্স অটো-লিংক যাচাইয়ের সময় টেলিগ্রাম রিজলভ লিমিট দিয়েছে"
-            else:
-                bkt, lbl, rsn = "resolve_chat", "গ্রুপ লিংক যাচাই", "সোর্স অটো-লিংক যাচাইয়ের সময় টেলিগ্রাম রেট-লিমিট দিয়েছে"
-            record_account_rate_limit(acc_id, bkt, fl.seconds, lbl, rsn, detail=disp_url)
-            if fl.seconds > 120:
-                auto_join_cooldown_until[(acc_id, cd_scope)] = time.time() + fl.seconds
-                return {"status": "flood", "seconds": fl.seconds}
-            await asyncio.sleep(fl.seconds + 2)
-
-    if status_note == "too_many_channels":
-        record_account_rate_limit(
-            acc_id, "too_many_channels", 0, "সর্বোচ্চ চ্যানেল জয়েন সীমা (~৫০০)",
-            "অ্যাকাউন্টের সর্বোচ্চ চ্যানেল সীমা পূর্ণ হওয়ায় অটো-জয়েন সাময়িক থেমেছে",
-            detail=disp_url, sticky=True,
-        )
-        return {"status": "too_many_channels"}
-    if not ent:
-        return {"status": status_note}
-
-    pid = normalize_peer_id(ent)
-    pcanon = to_canonical_id(pid)
-    if src_chat_id and pcanon == to_canonical_id(src_chat_id):
-        return {"status": "same_chat"}
-
-    if is_invite and not freshly_joined:
-        return {"status": "already_member"}
-    if not freshly_joined and is_account_already_member(acc_id, ent, canon_key, prof):
-        return {"status": "already_member"}
-
-    vid_total = 0
-    for _ in range(2):
-        try:
-            vid_total = await count_real_videos_in_chat(uc, ent, min_videos=AUTO_JOIN_MIN_VIDEOS)
-            break
-        except FloodWaitError as fl:
-            record_account_rate_limit(
-                acc_id, "video_count", fl.seconds, "ভিডিও গণনা / সার্চ",
-                "অটো-জয়েন ভিডিও সংখ্যা গণনার সময় টেলিগ্রাম সার্চ লিমিট দিয়েছে", detail=disp_url,
-            )
-            if fl.seconds > 120:
-                if freshly_joined:
-                    await leave_chat_silently(uc, ent)
-                return {"status": "flood", "seconds": fl.seconds}
-            await asyncio.sleep(fl.seconds + 2)
-
-    if vid_total < AUTO_JOIN_MIN_VIDEOS:
-        if freshly_joined:
-            await leave_chat_silently(uc, ent)
-        return {"status": "under_min", "videos": vid_total}
-
-    if not freshly_joined:
+    try:
         for _ in range(2):
             try:
-                if isinstance(ent, types.Channel):
-                    await uc(functions.channels.JoinChannelRequest(ent))
-                    freshly_joined = True
-                break
-            except UserAlreadyParticipantError:
-                return {"status": "already_member"}
-            except FloodWaitError as fl:
-                record_account_rate_limit(
-                    acc_id, "join_channel", fl.seconds, "পাবলিক গ্রুপে জয়েন",
-                    "অটো পাবলিক গ্রুপে জয়েন করার সময় টেলিগ্রাম রেট-লিমিট দিয়েছে", detail=disp_url,
+                ent, freshly_joined, status_note = await resolve_chat_link_for_hunt(
+                    uc, canon_key, allow_join=is_invite, acc_id=acc_id
                 )
+                break
+            except FloodWaitError as fl:
+                if is_invite and getattr(fl, "_from_check_invite", False):
+                    bkt, lbl, rsn = "check_invite", "প্রাইভেট ইনভাইট চেক", "সোর্স অটো-লিংক চেক করার সময় টেলিগ্রাম ইনভাইট-চেক রেট-লিমিট দিয়েছে"
+                elif is_invite:
+                    bkt, lbl, rsn = "import_invite", "প্রাইভেট গ্রুপে জয়েন", "সোর্স অটো-লিংকে জয়েন করার সময় টেলিগ্রাম জয়েন রেট-লিমিট দিয়েছে"
+                elif canon_key.startswith("user:"):
+                    bkt, lbl, rsn = "resolve_user", "পাবলিক ইউজারনেম/লিংক খোঁজা", "সোর্স অটো-লিংক যাচাইয়ের সময় টেলিগ্রাম রিজলভ লিমিট দিয়েছে"
+                else:
+                    bkt, lbl, rsn = "resolve_chat", "গ্রুপ লিংক যাচাই", "সোর্স অটো-লিংক যাচাইয়ের সময় টেলিগ্রাম রেট-লিমিট দিয়েছে"
+                record_account_rate_limit(acc_id, bkt, fl.seconds, lbl, rsn, detail=disp_url)
                 if fl.seconds > 120:
-                    auto_join_cooldown_until[(acc_id, "public")] = time.time() + fl.seconds
+                    auto_join_cooldown_until[(acc_id, cd_scope)] = time.time() + fl.seconds
                     return {"status": "flood", "seconds": fl.seconds}
                 await asyncio.sleep(fl.seconds + 2)
-            except tl_errors.InviteRequestSentError:
-                return {"status": "approval_required"}
-            except tl_errors.ChannelsTooMuchError as ctm:
-                classify_and_record_account_error(acc_id, ctm, detail=disp_url)
-                record_account_rate_limit(
-                    acc_id, "too_many_channels", 0, "সর্বোচ্চ চ্যানেল জয়েন সীমা (~৫০০)",
-                    "অ্যাকাউন্টের সর্বোচ্চ চ্যানেল সীমা পূর্ণ হওয়ায় জয়েন হয়নি",
-                    detail=disp_url, sticky=True,
-                )
-                return {"status": "too_many_channels"}
-            except Exception as j_err:
-                classify_and_record_account_error(acc_id, j_err, detail=disp_url)
-                logger.warning(f"🤖 [AutoJoin:{acc_id}] Join error for {disp_url}: {j_err}")
-                return {"status": "error"}
 
-    if not freshly_joined:
-        return {"status": "not_joined"}
-
-    title = getattr(ent, "title", None) or getattr(ent, "username", None) or disp_url
-    entry = record_auto_joined_group(
-        prof_key, pid, title, disp_url, canon_key, vid_total, source_title, acc_id=acc_id, ent=ent
-    )
-    logger.info(f"🆕 [AutoJoin:{prof_key}] Joined {entry['title']!r} ({vid_total} videos) from [{source_title}]")
-
-    if prof.get("notify_on_forward", True) and prof.get("notify_chat_id") and bot_client.is_connected():
-        try:
-            await bot_client.send_message(
-                prof["notify_chat_id"],
-                f"🆕 <b>সোর্স লিংক থেকে নতুন গ্রুপে অটো জয়েন!</b>\n\n"
-                f"📂 <b>গ্রুপ:</b> {h(entry['title'])}\n"
-                f"🎥 <b>মোট ভিডিও:</b> <code>{entry['videos']}</code> টি\n"
-                f"🔗 <b>লিংক:</b> {h(entry['link'])}\n"
-                f"📌 <b>সোর্স গ্রুপ:</b> {h(entry['source_title'])}",
-                buttons=[[Button.inline(f"🆕 নতুন জয়েন করা গ্রুপ ({len(prof['auto_joined_groups'])}টি)", f"aj_pg:{prof_key}:0".encode())]],
-                link_preview=False,
+        if status_note == "too_many_channels":
+            record_account_rate_limit(
+                acc_id, "too_many_channels", 0, "সর্বোচ্চ চ্যানেল জয়েন সীমা (~৫০০)",
+                "অ্যাকাউন্টের সর্বোচ্চ চ্যানেল সীমা পূর্ণ হওয়ায় অটো-জয়েন সাময়িক থেমেছে",
+                detail=disp_url, sticky=True,
             )
-        except Exception:
-            pass
-    return {"status": "joined", "entry": entry}
+            return {"status": "too_many_channels"}
+        if not ent:
+            return {"status": status_note}
+
+        pid = normalize_peer_id(ent)
+        pcanon = to_canonical_id(pid)
+        if src_chat_id and pcanon == to_canonical_id(src_chat_id):
+            return {"status": "same_chat"}
+
+        if is_invite and not freshly_joined:
+            return {"status": "already_member"}
+        if not freshly_joined and is_account_already_member(acc_id, ent, canon_key, prof):
+            return {"status": "already_member"}
+
+        vid_total = 0
+        for _ in range(2):
+            try:
+                vid_total = await count_real_videos_in_chat(uc, ent, min_videos=AUTO_JOIN_MIN_VIDEOS)
+                break
+            except FloodWaitError as fl:
+                record_account_rate_limit(
+                    acc_id, "video_count", fl.seconds, "ভিডিও গণনা / সার্চ",
+                    "অটো-জয়েন ভিডিও সংখ্যা গণনার সময় টেলিগ্রাম সার্চ লিমিট দিয়েছে", detail=disp_url,
+                )
+                if fl.seconds > 120:
+                    return {"status": "flood", "seconds": fl.seconds}
+                await asyncio.sleep(fl.seconds + 2)
+
+        if vid_total <= 0 or vid_total < AUTO_JOIN_MIN_VIDEOS:
+            logger.info(f"🚪 [AutoJoin:{acc_id}] Skipping/leaving <{AUTO_JOIN_MIN_VIDEOS} video chat {disp_url} (videos={vid_total})")
+            return {"status": "under_min", "videos": vid_total}
+
+        if not freshly_joined:
+            for _ in range(2):
+                try:
+                    if isinstance(ent, types.Channel):
+                        await uc(functions.channels.JoinChannelRequest(ent))
+                        freshly_joined = True
+                    break
+                except UserAlreadyParticipantError:
+                    return {"status": "already_member"}
+                except FloodWaitError as fl:
+                    record_account_rate_limit(
+                        acc_id, "join_channel", fl.seconds, "পাবলিক গ্রুপে জয়েন",
+                        "অটো পাবলিক গ্রুপে জয়েন করার সময় টেলিগ্রাম রেট-লিমিট দিয়েছে", detail=disp_url,
+                    )
+                    if fl.seconds > 120:
+                        auto_join_cooldown_until[(acc_id, "public")] = time.time() + fl.seconds
+                        return {"status": "flood", "seconds": fl.seconds}
+                    await asyncio.sleep(fl.seconds + 2)
+                except tl_errors.InviteRequestSentError:
+                    return {"status": "approval_required"}
+                except tl_errors.ChannelsTooMuchError as ctm:
+                    classify_and_record_account_error(acc_id, ctm, detail=disp_url)
+                    record_account_rate_limit(
+                        acc_id, "too_many_channels", 0, "সর্বোচ্চ চ্যানেল জয়েন সীমা (~৫০০)",
+                        "অ্যাকাউন্টের সর্বোচ্চ চ্যানেল সীমা পূর্ণ হওয়ায় জয়েন হয়নি",
+                        detail=disp_url, sticky=True,
+                    )
+                    return {"status": "too_many_channels"}
+                except Exception as j_err:
+                    classify_and_record_account_error(acc_id, j_err, detail=disp_url)
+                    logger.warning(f"🤖 [AutoJoin:{acc_id}] Join error for {disp_url}: {j_err}")
+                    return {"status": "error"}
+
+        if not freshly_joined:
+            return {"status": "not_joined"}
+
+        kept_joined = True
+        if prof.get("auto_mute_joined", True):
+            try:
+                await mute_single_chat(uc, ent, mute=True)
+            except Exception:
+                pass
+
+        title = getattr(ent, "title", None) or getattr(ent, "username", None) or disp_url
+        entry = record_auto_joined_group(
+            prof_key, pid, title, disp_url, canon_key, vid_total, source_title, acc_id=acc_id, ent=ent
+        )
+        logger.info(f"🆕 [AutoJoin:{prof_key}] Joined {entry['title']!r} ({vid_total} videos) from [{source_title}]")
+
+        if prof.get("notify_on_forward", True) and prof.get("notify_chat_id") and bot_client.is_connected():
+            try:
+                await bot_client.send_message(
+                    prof["notify_chat_id"],
+                    f"🆕 <b>সোর্স লিংক থেকে নতুন গ্রুপে অটো জয়েন!</b>\n\n"
+                    f"📂 <b>গ্রুপ:</b> {h(entry['title'])}\n"
+                    f"🎥 <b>মোট ভিডিও:</b> <code>{entry['videos']}</code> টি\n"
+                    f"🔗 <b>লিংক:</b> {h(entry['link'])}\n"
+                    f"📌 <b>সোর্স গ্রুপ:</b> {h(entry['source_title'])}",
+                    buttons=[[Button.inline(f"🆕 নতুন জয়েন করা গ্রুপ ({len(prof['auto_joined_groups'])}টি)", f"aj_pg:{prof_key}:0".encode())]],
+                    link_preview=False,
+                )
+            except Exception:
+                pass
+        return {"status": "joined", "entry": entry}
+    finally:
+        if freshly_joined and ent is not None and not kept_joined:
+            await leave_chat_verified(uc, ent, acc_id=acc_id, label=disp_url)
 
 async def auto_join_worker():
     logger.info("🔗 Auto source link-joiner worker online.")
@@ -2776,6 +3268,8 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
             try:
                 s_entity = await get_entity_safe(src_client, sid, f"u_{acc_id}")
                 if not s_entity:
+                    if profile.get("auto_remove_banned", True):
+                        await probe_and_cleanup_if_banned(src_client, sid, acc_id=acc_id, prof_key=prof_key)
                     continue
 
                 src_canon = to_canonical_id(sid)
@@ -3053,6 +3547,10 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
                 raise
             except Exception as src_err:
                 logger.error(f"Source sync error on {sid} ({prof_key}): {src_err}")
+                if profile.get("auto_remove_banned", True):
+                    ban_r = is_banned_or_dead_error(src_err)
+                    if ban_r:
+                        await purge_banned_chat_from_state(sid, ban_r, acc_id=acc_id, client=src_client, prof_key=prof_key)
                 failed += 1
                 continue
     except asyncio.CancelledError:
@@ -3247,16 +3745,8 @@ def trigger_hunt_stop(prof_key: str, sender_id: int | None = None) -> tuple[bool
             return True, k
     return False, str(prof_key)
 
-async def leave_chat_silently(uc: TelegramClient, ent):
-    if ent is None:
-        return
-    try:
-        if isinstance(ent, types.Channel):
-            await uc(functions.channels.LeaveChannelRequest(ent))
-        elif isinstance(ent, types.Chat):
-            await uc(functions.messages.DeleteChatUserRequest(ent.id, types.InputUserSelf()))
-    except Exception:
-        pass
+async def leave_chat_silently(uc: TelegramClient, ent, acc_id: int | None = None, label: str = "") -> bool:
+    return await leave_chat_verified(uc, ent, acc_id=acc_id or _resolve_client_uid(uc), label=label)
 
 async def resolve_chat_link_for_hunt(
     uc: TelegramClient, raw_or_key: str, allow_join: bool = True, acc_id: int | None = None
@@ -3303,8 +3793,13 @@ async def resolve_chat_link_for_hunt(
                 if not allow_join:
                     return None, False, "join_skipped"
                 updates = await uc(functions.messages.ImportChatInviteRequest(invite_hash))
-                if getattr(updates, "chats", None):
-                    ent = updates.chats[0]
+                chats_list = getattr(updates, "chats", None) or []
+                if chats_list:
+                    chk_title = (getattr(chk, "title", None) or "").strip()
+                    ent = next(
+                        (c for c in chats_list if chk_title and getattr(c, "title", None) == chk_title and not type(c).__name__.endswith("Forbidden")),
+                        next((c for c in chats_list if not type(c).__name__.endswith("Forbidden")), chats_list[0]),
+                    )
                     freshly_joined = True
         elif canon_key.startswith("cid:"):
             peer_id = int(f"-100{canon_key.split(':', 1)[1]}")
@@ -4622,6 +5117,10 @@ def get_main_menu_buttons(prof_key: str, is_private: bool = True):
             ),
         ],
         [Button.inline("👤 ইউজার নাম আনুন", f"ue_src:{prof_key}:0".encode())],
+        [
+            Button.inline("🔇 সব গ্রুপ মিউট", f"mute_all:{prof_key}:1".encode()),
+            Button.inline("🔊 সব গ্রুপ আনমিউট", f"mute_all:{prof_key}:0".encode()),
+        ],
         [Button.inline(
             f"⏳ রেট-লিমিট ({len(get_account_rate_limit_entries(acc_id)[0])}টি সক্রিয় 🔴)"
             if get_account_rate_limit_entries(acc_id)[0]
@@ -4632,6 +5131,7 @@ def get_main_menu_buttons(prof_key: str, is_private: bool = True):
             ),
             f"rl:{prof_key}".encode(),
         )],
+        [Button.inline("📊 টুলস, ক্লিনআপ ও পরিসংখ্যান", f"tools:{prof_key}".encode())],
         [
             Button.inline("👤 অ্যাকাউন্ট ম্যানেজার", f"acc:{prof_key}".encode()),
             Button.inline("⚙️ সেটিংস ও অপশন", f"cfg:{prof_key}".encode()),
@@ -4646,6 +5146,8 @@ def get_settings_text(prof_key: str) -> str:
     m_flt = "শুধুমাত্র ভিডিও" if p.get("media_filter") == "video_only" else "সব মিডিয়া (ভিডিও + ফটো)"
     auto_st = "🟢 চালু" if p.get("auto_forward_enabled", True) else "🔴 বন্ধ"
     aj_st = "🟢 চালু" if p.get("auto_join_links", True) else "🔴 বন্ধ"
+    arb_st = "🟢 চালু" if p.get("auto_remove_banned", True) else "🔴 বন্ধ"
+    amj_st = "🟢 চালু" if p.get("auto_mute_joined", True) else "🔴 বন্ধ"
     dup_st = "🟢 সক্রিয়" if p.get("duplicate_protection", True) else "🔴 নিষ্ক্রিয়"
     ntf_st = "🟢 চালু" if p.get("notify_on_forward", True) else "🔴 বন্ধ"
 
@@ -4654,6 +5156,8 @@ def get_settings_text(prof_key: str) -> str:
         f"🛡️ <b>ডুপ্লিকেট ফিল্টার:</b> {dup_st}\n"
         f"⚡ <b>লাইভ অটো-ফরোয়ার্ড:</b> {auto_st}\n"
         f"🔗 <b>সোর্স লিংক অটো-জয়েন (>৫০ ভিডিও):</b> {aj_st}\n"
+        f"🚫 <b>ব্যানড গ্রুপ অটো-ডিলিট:</b> {arb_st}\n"
+        f"🔕 <b>নতুন জয়েন অটো-মিউট:</b> {amj_st}\n"
         f"📝 <b>ক্যাপশন মোড:</b> {c_mode}\n"
         f"🎥 <b>মিডিয়া ফিল্টার:</b> {m_flt}\n"
         f"🔔 <b>লাইভ নোটিফিকেশন:</b> {ntf_st}"
@@ -4665,11 +5169,150 @@ def get_settings_buttons(prof_key: str):
         [Button.inline("🔴 ডুপ্লিকেট ফিল্টার বন্ধ করুন" if p.get("duplicate_protection", True) else "🟢 ডুপ্লিকেট ফিল্টার চালু করুন", f"tog:{prof_key}:dup".encode())],
         [Button.inline("🔴 অটো-ফরোয়ার্ড বন্ধ করুন" if p.get("auto_forward_enabled", True) else "🟢 অটো-ফরোয়ার্ড চালু করুন", f"tog:{prof_key}:auto".encode())],
         [Button.inline("🔴 সোর্স অটো-জয়েন বন্ধ করুন" if p.get("auto_join_links", True) else "🟢 সোর্স অটো-জয়েন চালু করুন", f"tog:{prof_key}:ajl".encode())],
+        [Button.inline("🔴 ব্যানড অটো-ডিলিট বন্ধ" if p.get("auto_remove_banned", True) else "🟢 ব্যানড অটো-ডিলিট চালু", f"tog:{prof_key}:arb".encode())],
+        [Button.inline("🔴 জয়েন অটো-মিউট বন্ধ" if p.get("auto_mute_joined", True) else "🟢 জয়েন অটো-মিউট চালু", f"tog:{prof_key}:amj".encode())],
         [Button.inline("🧹 ক্লিন মোড (ক্যাপশন মুছুন)" if p.get("caption_mode") == "original" else "📄 আসল ক্যাপশন রাখুন", f"tog:{prof_key}:cap".encode())],
         [Button.inline("📁 সব মিডিয়া (ভিডিও+ফটো)" if p.get("media_filter") == "video_only" else "🎥 শুধুমাত্র ভিডিও", f"tog:{prof_key}:flt".encode())],
         [Button.inline("🔕 নোটিফিকেশন বন্ধ করুন" if p.get("notify_on_forward", True) else "🔔 নোটিফিকেশন চালু করুন", f"tog:{prof_key}:ntf".encode())],
         [Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
     ]
+
+def build_tools_and_stats_text_and_buttons(prof_key: str) -> tuple[str, list]:
+    p = get_profile(prof_key)
+    acc_id = p.get("active_account_id")
+    src_n = len(p.get("source_ids", []))
+    tgt_n = len(p.get("target_ids", []))
+    aj_n = len(p.get("auto_joined_groups", []))
+    dup_n = len(p.get("seen_fingerprints", []))
+    fwd_n = p.get("forwarded_count", 0)
+    ban_logs = p.get("removed_banned_logs", []) or []
+    arb_st = "🟢 চালু" if p.get("auto_remove_banned", True) else "🔴 বন্ধ"
+    cached_n = len(dialog_caches.get(acc_id, {}).get("list", [])) if acc_id else 0
+
+    lines = [
+        "📊 <b>বট পরিসংখ্যান, ক্লিনআপ ও কুইক টুলস</b>\n",
+        f"👤 <b>অ্যাকাউন্ট:</b> {get_account_badge(p)}",
+        f"📥 <b>সোর্স:</b> <code>{src_n}</code> টি | 📤 <b>টার্গেট:</b> <code>{tgt_n}</code> টি",
+        f"🆕 <b>নতুন অটো-জয়েন:</b> <code>{aj_n}</code> টি | 💬 <b>ক্যাশড গ্রুপ:</b> <code>{cached_n}</code> টি",
+        f"🎬 <b>মোট ফরোয়ার্ড:</b> <code>{fwd_n}</code> টি | ♻️ <b>ডুপ্লিকেট ক্যাশ:</b> <code>{dup_n}</code> টি",
+        f"🚫 <b>ব্যানড গ্রুপ অটো-ডিলিট:</b> {arb_st} (মোট ডিলিট রেকর্ড: <code>{len(ban_logs)}</code> টি)",
+    ]
+
+    if ban_logs:
+        lines.append("\n🗑️ <b>সম্প্রতি অটো-ডিলিট হওয়া ব্যান/নষ্ট গ্রুপ:</b>")
+        for idx, b in enumerate(ban_logs[:5], 1):
+            lines.append(
+                f"{idx}. <b>{h(b.get('title', b.get('id')))}</b> [<code>{h(b.get('removed_at', ''))}</code>]\n"
+                f"   ↳ {h(b.get('reason', ''))}"
+            )
+
+    btns = [
+        [
+            Button.inline("🔇 সব গ্রুপ মিউট", f"mute_all:{prof_key}:1".encode()),
+            Button.inline("🔊 সব গ্রুপ আনমিউট", f"mute_all:{prof_key}:0".encode()),
+        ],
+        [Button.inline("🧹 ব্যানড গ্রুপ চেক ও ডিলিট", f"clean_ban:{prof_key}".encode())],
+        [Button.inline("🗑️ ০-ভিডিও গ্রুপ ছাড়ুন (ক্লিনআপ)", f"leave_zero:{prof_key}".encode())],
+        [Button.inline("♻️ ডুপ্লিকেট ক্যাশ রিসেট করুন", f"clr_dup:{prof_key}".encode())],
+        [Button.inline("🔄 রিফ্রেশ", f"tools:{prof_key}".encode()), Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
+    ]
+    return "\n".join(lines), btns
+
+async def run_bulk_mute_all_task(prof_key: str, acc_id: int | None, mute: bool, reply_chat_id: int, status_msg_id: int):
+    uc = user_clients.get(acc_id) if acc_id else None
+    action_bn = "মিউট" if mute else "আনমিউট"
+    try:
+        if uc is None:
+            await bot_client.edit_message(
+                reply_chat_id, status_msg_id,
+                "⚠️ সব গ্রুপ মিউট/আনমিউট করতে আপনার টেলিগ্রাম অ্যাকাউন্ট কানেক্ট থাকতে হবে।",
+                buttons=[[Button.inline("📲 অ্যাকাউন্ট কানেক্ট করুন", f"login:{prof_key}".encode())], [Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
+            )
+            return
+
+        last_upd = 0.0
+        async def _prog(sc, upd):
+            nonlocal last_upd
+            if time.monotonic() - last_upd < 3.0:
+                return
+            last_upd = time.monotonic()
+            try:
+                await bot_client.edit_message(
+                    reply_chat_id, status_msg_id,
+                    f"{'🔇' if mute else '🔊'} <b>সব গ্রুপ {action_bn} করা হচ্ছে...</b>\n"
+                    f"📊 চেক: <code>{sc}</code> টি | আপডেট: <code>{upd}</code> টি",
+                )
+            except Exception:
+                pass
+
+        res = await apply_mute_all_groups(uc, acc_id, mute=mute, progress_cb=_prog)
+        if res.get("ok"):
+            icon = "🔇" if mute else "🔊"
+            await bot_client.edit_message(
+                reply_chat_id, status_msg_id,
+                f"{icon} <b>সব গ্রুপ সফলভাবে {action_bn} করা হয়েছে!</b>\n\n"
+                f"• গ্লোবাল গ্রুপ ও চ্যানেল সেটিংস: ✅ আপডেটেড\n"
+                f"• মোট গ্রুপ/চ্যানেল যাচাই: <code>{res['scanned']}</code> টি\n"
+                f"• কাস্টম {action_bn} আপডেট: <code>{res['updated']}</code> টি",
+                buttons=[[Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode()), Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
+            )
+        else:
+            await bot_client.edit_message(
+                reply_chat_id, status_msg_id,
+                f"⚠️ সব গ্রুপ {action_bn} সম্পূর্ণ হয়নি: <code>{h(res.get('error', 'unknown'))}</code>",
+                buttons=[[Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
+            )
+    finally:
+        active_bulk_tools.pop(prof_key, None)
+
+async def run_banned_cleanup_task(prof_key: str, reply_chat_id: int, status_msg_id: int):
+    try:
+        res = await scan_and_remove_banned_chats_for_profile(prof_key)
+        rem = res.get("removed", [])
+        chk = res.get("checked", 0)
+        if rem:
+            items_txt = "\n".join(f"• 🗑️ <b>{h(r['title'])}</b> — {h(r['reason'])}" for r in rem[:12])
+            body = (
+                f"✅ <b>ব্যানড/নষ্ট গ্রুপ পরিষ্কার সম্পন্ন!</b>\n\n"
+                f"🔎 মোট যাচাই: <code>{chk}</code> টি | 🗑️ ডিলিট হয়েছে: <code>{len(rem)}</code> টি\n\n"
+                f"{items_txt}"
+            )
+        else:
+            body = f"🟢 <b>সবগুলো গ্রুপ সুস্থ আছে!</b>\n\n🔎 মোট <code>{chk}</code> টি সোর্স/টার্গেট/অটো-জয়েন গ্রুপ যাচাই করে কোনো ব্যানড বা নষ্ট গ্রুপ পাওয়া যায়নি।"
+        await bot_client.edit_message(
+            reply_chat_id, status_msg_id, body,
+            buttons=[[Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode()), Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
+        )
+    finally:
+        active_bulk_tools.pop(prof_key, None)
+
+async def run_zero_video_cleanup_task(prof_key: str, acc_id: int | None, reply_chat_id: int, status_msg_id: int):
+    uc = user_clients.get(acc_id) if acc_id else None
+    try:
+        if uc is None:
+            await bot_client.edit_message(
+                reply_chat_id, status_msg_id,
+                "⚠️ ০-ভিডিও গ্রুপ যাচাই করতে অ্যাকাউন্ট কানেক্ট থাকতে হবে।",
+                buttons=[[Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
+            )
+            return
+        res = await leave_zero_video_groups_for_profile(prof_key, acc_id, uc)
+        left_list = res.get("left", [])
+        if left_list:
+            names = "\n".join(f"• 🚪 {h(x['title'])}" for x in left_list[:15])
+            body = (
+                f"✅ <b>০-ভিডিও গ্রুপ ক্লিনআপ সম্পন্ন!</b>\n\n"
+                f"🔎 মোট যাচাই: <code>{res['checked']}</code> টি | 🚪 লিভ করা হয়েছে: <code>{len(left_list)}</code> টি\n\n"
+                f"{names}"
+            )
+        else:
+            body = f"🟢 <b>কোনো ০-ভিডিও গ্রুপ পাওয়া যায়নি!</b>\n\n🔎 মোট <code>{res['checked']}</code> টি গ্রুপ যাচাই করা হয়েছে (আপনার টার্গেট গ্রুপগুলো নিরাপদ রাখা হয়েছে)।"
+        await bot_client.edit_message(
+            reply_chat_id, status_msg_id, body,
+            buttons=[[Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode()), Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
+        )
+    finally:
+        active_bulk_tools.pop(prof_key, None)
 
 def build_auto_joined_page_text_and_buttons(prof_key: str, page: int = 0) -> tuple[str, list]:
     prof = get_profile(prof_key)
@@ -5448,6 +6091,57 @@ async def bot_users_cmd_handler(event):
     sender_id = getattr(event, "sender_id", None) or event.chat_id
     await prompt_user_export_source(event.reply, sender_id, prof_key, page=0)
 
+@bot_client.on(events.NewMessage(pattern=r"^/(muteall|unmuteall)(?:@autforwbdbot)?$"))
+async def bot_muteall_cmd_handler(event):
+    if event.out or not await is_operator_authorized(event):
+        return
+    mute = event.pattern_match.group(1).lower() == "muteall"
+    prof_key, _ = await resolve_profile_key_from_chat(event)
+    acc_id = get_profile(prof_key).get("active_account_id")
+    if prof_key in active_bulk_tools:
+        await event.reply("⚠️ একটি টুল কাজ ইতিমধ্যেই চলছে, অনুগ্রহ করে একটু অপেক্ষা করুন।")
+        return
+    icon = "🔇" if mute else "🔊"
+    status_msg = await event.reply(f"{icon} <b>সব গ্রুপ ও চ্যানেল {'মিউট' if mute else 'আনমিউট'} করা হচ্ছে...</b>")
+    active_bulk_tools[prof_key] = asyncio.create_task(
+        run_bulk_mute_all_task(prof_key, acc_id, mute, event.chat_id, status_msg.id)
+    )
+
+@bot_client.on(events.NewMessage(pattern=r"^/(cleanbanned|banned)(?:@autforwbdbot)?$"))
+async def bot_cleanbanned_cmd_handler(event):
+    if event.out or not await is_operator_authorized(event):
+        return
+    prof_key, _ = await resolve_profile_key_from_chat(event)
+    if prof_key in active_bulk_tools:
+        await event.reply("⚠️ একটি টুল কাজ ইতিমধ্যেই চলছে, অনুগ্রহ করে একটু অপেক্ষা করুন।")
+        return
+    status_msg = await event.reply("🧹 <b>ব্যানড ও নষ্ট গ্রুপ চেক করে ডিলিট করা হচ্ছে...</b>")
+    active_bulk_tools[prof_key] = asyncio.create_task(
+        run_banned_cleanup_task(prof_key, event.chat_id, status_msg.id)
+    )
+
+@bot_client.on(events.NewMessage(pattern=r"^/(leaveempty|leavezero)(?:@autforwbdbot)?$"))
+async def bot_leavezero_cmd_handler(event):
+    if event.out or not await is_operator_authorized(event):
+        return
+    prof_key, _ = await resolve_profile_key_from_chat(event)
+    acc_id = get_profile(prof_key).get("active_account_id")
+    if prof_key in active_bulk_tools:
+        await event.reply("⚠️ একটি টুল কাজ ইতিমধ্যেই চলছে, অনুগ্রহ করে একটু অপেক্ষা করুন।")
+        return
+    status_msg = await event.reply("🗑️ <b>০-ভিডিও গ্রুপগুলো খুঁজে লিভ করা হচ্ছে...</b>")
+    active_bulk_tools[prof_key] = asyncio.create_task(
+        run_zero_video_cleanup_task(prof_key, acc_id, event.chat_id, status_msg.id)
+    )
+
+@bot_client.on(events.NewMessage(pattern=r"^/(stats|tools)(?:@autforwbdbot)?$"))
+async def bot_stats_cmd_handler(event):
+    if event.out or not await is_operator_authorized(event):
+        return
+    prof_key, _ = await resolve_profile_key_from_chat(event)
+    txt, btns = build_tools_and_stats_text_and_buttons(prof_key)
+    await event.reply(txt, buttons=btns)
+
 # ==================== BOT CALLBACK HANDLER ====================
 
 @bot_client.on(events.CallbackQuery)
@@ -5798,6 +6492,65 @@ async def bot_callback_handler(event):
         hunt_state["task"] = asyncio.create_task(run_link_hunter(prof_key, acc_id, cid, event.chat_id, msg_id))
         return
 
+    if cmd == "tools":
+        await event.answer()
+        txt, btns = build_tools_and_stats_text_and_buttons(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "mute_all":
+        mute = (len(parts) > 2 and parts[2] == "1")
+        if prof_key in active_bulk_tools:
+            await event.answer("⚠️ একটি কাজ ইতিমধ্যেই চলছে, একটু অপেক্ষা করুন!", alert=True)
+            return
+        acc_id = profile.get("active_account_id")
+        icon = "🔇" if mute else "🔊"
+        action_bn = "মিউট" if mute else "আনমিউট"
+        await event.answer(f"{icon} সব গ্রুপ {action_bn} করা শুরু হচ্ছে...", alert=False)
+        status_msg = await safe_edit_message(
+            event,
+            f"{icon} <b>সব গ্রুপ ও চ্যানেল {action_bn} করা হচ্ছে...</b>\nঅপেক্ষা করুন...",
+        )
+        msg_id = status_msg.id if status_msg else event.message_id
+        active_bulk_tools[prof_key] = asyncio.create_task(
+            run_bulk_mute_all_task(prof_key, acc_id, mute, event.chat_id, msg_id)
+        )
+        return
+
+    if cmd == "clean_ban":
+        if prof_key in active_bulk_tools:
+            await event.answer("⚠️ একটি কাজ ইতিমধ্যেই চলছে, একটু অপেক্ষা করুন!", alert=True)
+            return
+        await event.answer("🧹 ব্যানড গ্রুপ চেক করা হচ্ছে...", alert=False)
+        status_msg = await safe_edit_message(event, "🧹 <b>ব্যানড ও অকার্যকর গ্রুপ চেক করে ডিলিট করা হচ্ছে...</b>")
+        msg_id = status_msg.id if status_msg else event.message_id
+        active_bulk_tools[prof_key] = asyncio.create_task(
+            run_banned_cleanup_task(prof_key, event.chat_id, msg_id)
+        )
+        return
+
+    if cmd == "leave_zero":
+        if prof_key in active_bulk_tools:
+            await event.answer("⚠️ একটি কাজ ইতিমধ্যেই চলছে, একটু অপেক্ষা করুন!", alert=True)
+            return
+        acc_id = profile.get("active_account_id")
+        await event.answer("🗑️ ০-ভিডিও গ্রুপ স্ক্যান শুরু হচ্ছে...", alert=False)
+        status_msg = await safe_edit_message(event, "🗑️ <b>ভিডিও নেই এমন গ্রুপগুলো খুঁজে লিভ করা হচ্ছে...</b>")
+        msg_id = status_msg.id if status_msg else event.message_id
+        active_bulk_tools[prof_key] = asyncio.create_task(
+            run_zero_video_cleanup_task(prof_key, acc_id, event.chat_id, msg_id)
+        )
+        return
+
+    if cmd == "clr_dup":
+        old_n = len(profile.get("seen_fingerprints", []))
+        profile["seen_fingerprints"] = []
+        save_state()
+        await event.answer(f"♻️ {old_n}টি ডুপ্লিকেট ক্যাশ মুছে ফেলা হয়েছে!", alert=False)
+        txt, btns = build_tools_and_stats_text_and_buttons(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
     if cmd == "cfg":
         await event.answer()
         await safe_edit_message(event, get_settings_text(prof_key), buttons=get_settings_buttons(prof_key))
@@ -5820,6 +6573,12 @@ async def bot_callback_handler(event):
         elif key == "ajl":
             profile["auto_join_links"] = not profile.get("auto_join_links", True)
             await event.answer("🔗 সোর্স অটো-জয়েন পরিবর্তন হয়েছে!")
+        elif key == "arb":
+            profile["auto_remove_banned"] = not profile.get("auto_remove_banned", True)
+            await event.answer("🚫 ব্যানড গ্রুপ অটো-ডিলিট পরিবর্তন হয়েছে!")
+        elif key == "amj":
+            profile["auto_mute_joined"] = not profile.get("auto_mute_joined", True)
+            await event.answer("🔕 নতুন জয়েন অটো-মিউট পরিবর্তন হয়েছে!")
         elif key == "ntf":
             profile["notify_on_forward"] = not profile.get("notify_on_forward", True)
             await event.answer("🔔 নোটিফিকেশন সেটিংস পরিবর্তন হয়েছে!")
@@ -6425,6 +7184,7 @@ async def main():
     asyncio.create_task(start_health_server())
     asyncio.create_task(video_forward_worker())
     asyncio.create_task(auto_join_worker())
+    asyncio.create_task(maintenance_cleanup_worker())
     asyncio.create_task(pending_login_reaper())
 
     # 1. Start default owner account from SESSION_STRING if provided

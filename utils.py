@@ -114,15 +114,23 @@ def is_video_message(message) -> bool:
         return False
     if is_sticker_message(message):
         return False
+    if getattr(message, "gif", None):
+        return False
+
+    doc = getattr(message, "document", None)
+    if doc:
+        for attr in getattr(doc, "attributes", []) or []:
+            if type(attr).__name__ == "DocumentAttributeAnimated":
+                return False
 
     if getattr(message, "video", None):
         return True
 
-    if getattr(message, "document", None):
-        mime = (getattr(message.document, "mime_type", "") or "").lower()
+    if doc:
+        mime = (getattr(doc, "mime_type", "") or "").lower()
         if mime.startswith("video/"):
             return True
-        for attr in getattr(message.document, "attributes", []):
+        for attr in getattr(doc, "attributes", []) or []:
             if type(attr).__name__ == "DocumentAttributeVideo":
                 return True
             file_name = (getattr(attr, "file_name", "") or "").lower()
