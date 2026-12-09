@@ -148,11 +148,14 @@ def make_default_profile(owner_chat_id: int, account_id: int | None = None, seed
             "auto_join_links": True,
             "auto_remove_banned": True,
             "auto_mute_joined": True,
+            "allow_download_reupload": True,
+            "max_video_mb": 0,
             "duplicate_protection": True,
             "notify_on_forward": True,
             "seen_fingerprints": [],
             "auto_joined_groups": [],
             "removed_banned_logs": [],
+            "reupload_bytes": 0,
             "forwarded_count": 13,
             "notify_chat_id": owner_chat_id,
         }
@@ -168,11 +171,14 @@ def make_default_profile(owner_chat_id: int, account_id: int | None = None, seed
         "auto_join_links": True,
         "auto_remove_banned": True,
         "auto_mute_joined": True,
+        "allow_download_reupload": True,
+        "max_video_mb": 0,
         "duplicate_protection": True,
         "notify_on_forward": True,
         "seen_fingerprints": [],
         "auto_joined_groups": [],
         "removed_banned_logs": [],
+        "reupload_bytes": 0,
         "forwarded_count": 0,
         "notify_chat_id": owner_chat_id,
     }
@@ -225,6 +231,8 @@ def load_state() -> dict:
         prof.setdefault("auto_join_links", True)
         prof.setdefault("auto_remove_banned", True)
         prof.setdefault("auto_mute_joined", True)
+        prof.setdefault("allow_download_reupload", True)
+        prof.setdefault("max_video_mb", 0)
         prof.setdefault("duplicate_protection", True)
         prof.setdefault("notify_on_forward", True)
         prof.setdefault("seen_fingerprints", [])
@@ -234,6 +242,7 @@ def load_state() -> dict:
         prof.setdefault("removed_banned_logs", [])
         if not isinstance(prof["removed_banned_logs"], list):
             prof["removed_banned_logs"] = []
+        prof.setdefault("reupload_bytes", 0)
         prof.setdefault("forwarded_count", 0)
         prof.setdefault("notify_chat_id", int(pk) if pk.lstrip("-").isdigit() else DEFAULT_OWNER_ID)
 
@@ -1056,12 +1065,17 @@ def is_eligible_media(message, profile: dict) -> bool:
     # Always skip Telegram stickers (.webm / .tgs / .webp / custom emoji) in ALL modes
     if is_sticker_message(message):
         return False
+
+    max_mb = int(profile.get("max_video_mb", 0) or 0)
+    fsize = getattr(getattr(message, "file", None), "size", 0) or 0
+    if max_mb > 0 and fsize > max_mb * 1024 * 1024:
+        return False
+
     m_filter = profile.get("media_filter", "video_only")
     if m_filter == "all_media":
         return True
     # Filter reaction GIFs / tiny silent animated loops (<500 KB) when video_only
     if getattr(message, "gif", None):
-        fsize = getattr(message.file, "size", 0) if message.file else 0
         if fsize and fsize < 500_000:
             return False
     return is_video_message(message)
@@ -2304,12 +2318,12 @@ async def distribute_video(
                 except Exception as e:
                     logger.debug(f"Cloud media reuse failed on {target_title}: {e}")
 
-            # Fast path B: Direct cloud forward / copy ONLY if source isn't restricted & video dims intact
+            # Fast path B: Direct cloud forward / copy ONLY if source isn't restricted & video dims intact (or re-upload disabled)
             if (
                 allow_cloud_probe
                 and payload is None
                 and u_client is source_client
-                and not source_has_broken_frame
+                and (not source_has_broken_frame or not profile.get("allow_download_reupload", True))
                 and src_canon not in restricted_source_chats
             ):
                 # B1: Native ForwardMessagesRequest(drop_author=True) — fastest instant server copy
@@ -2387,6 +2401,10 @@ async def distribute_video(
                             logger.warning(f"Direct forward error on {u_key}: {e}")
 
             # Fallback path C: Turbo 512KB download/upload preserving native video frame
+            if not profile.get("allow_download_reupload", True) and payload is None:
+                logger.info(f"⚡ [Download-Reupload OFF] Skipping protected download-upload for [{target_title}]")
+                return None
+
             p = await ensure_payload()
             if not p or not p.get("downloaded_path") or not os.path.exists(p["downloaded_path"]):
                 return None
@@ -2404,6 +2422,11 @@ async def distribute_video(
                     flood_cb=flood_cb,
                 )
                 if sent_msg:
+                    up_sz = getattr(getattr(message, "file", None), "size", 0) or (
+                        os.path.getsize(p["downloaded_path"]) if os.path.exists(p["downloaded_path"]) else 0
+                    )
+                    if up_sz:
+                        profile["reupload_bytes"] = int(profile.get("reupload_bytes", 0) or 0) + int(up_sz)
                     if reusable_cloud_media is None:
                         reusable_cloud_media = sent_msg.media
                         reusable_cloud_client = u_client
@@ -3357,7 +3380,7 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
 
                             _, (sw, sh) = build_video_attributes(msg, None)
                             is_broken = is_video_message(msg) and getattr(msg, "document", None) and (sw <= 16 or sh <= 16)
-                            if is_broken:
+                            if is_broken and profile.get("allow_download_reupload", True):
                                 res = await distribute_video(
                                     src_client, msg, sid, s_title, prof_key,
                                     send_notification=False, defer_save=True, flood_cb=sync_flood_cb
@@ -3412,6 +3435,10 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
                         continue
 
                     # Stage B (Restricted/Protected or fallback items): 2x Prefetch + 2x Upload Workers
+                    if not profile.get("allow_download_reupload", True):
+                        logger.info(f"⚡ [{prof_key}] Protected Download-Reupload OFF -> skipping Stage B on [{s_title}] (0 Render bandwidth used)")
+                        skipped_other += len(fallback_seed_msgs)
+                        continue
                     if sync_state["should_stop"] or (limit_count and copied >= limit_count):
                         continue
 
@@ -5059,6 +5086,9 @@ def get_main_menu_text(prof_key: str) -> str:
     c_mode = "আসল ক্যাপশন" if profile.get("caption_mode") == "original" else "ক্লিন (মুছে ফেলা)"
     auto_st = "🟢 চালু" if profile.get("auto_forward_enabled", True) else "🔴 বন্ধ"
     dup_st = "🟢 সক্রিয়" if profile.get("duplicate_protection", True) else "🔴 নিষ্ক্রিয়"
+    dlr_st = "🟢 চালু" if profile.get("allow_download_reupload", True) else "🔴 বন্ধ (শুধু ডিরেক্ট)"
+    max_mb = int(profile.get("max_video_mb", 0) or 0)
+    sz_txt = f"{max_mb} MB" if max_mb > 0 else "সীমাহীন"
     f_count = profile.get("forwarded_count", 0)
 
     warn = ""
@@ -5074,6 +5104,7 @@ def get_main_menu_text(prof_key: str) -> str:
         f"📥 <b>সোর্স ({len(s_ids)}টি):</b> {s_disp}\n"
         f"📤 <b>টার্গেট ({len(t_ids)}টি):</b> {t_disp}\n"
         f"🛡️ <b>ডুপ্লিকেট ফিল্টার:</b> {dup_st} | ⚡ <b>লাইভ:</b> {auto_st}\n"
+        f"📥 <b>ডাউনলোড-আপলোড:</b> {dlr_st} | 📏 <b>সাইজ:</b> {sz_txt}\n"
         f"📝 <b>ক্যাপশন:</b> {c_mode} | 📊 <b>মোট ফরোয়ার্ড:</b> <code>{f_count}</code> টি"
         f"{warn}\n"
         f"👇 <b>শুধুমাত্র নিচের বাটনে চাপুন:</b>"
@@ -5145,6 +5176,11 @@ def get_settings_text(prof_key: str) -> str:
     c_mode = "আসল ক্যাপশন" if p.get("caption_mode") == "original" else "ক্লিন (মুছে ফেলা)"
     m_flt = "শুধুমাত্র ভিডিও" if p.get("media_filter") == "video_only" else "সব মিডিয়া (ভিডিও + ফটো)"
     auto_st = "🟢 চালু" if p.get("auto_forward_enabled", True) else "🔴 বন্ধ"
+    dlr_on = p.get("allow_download_reupload", True)
+    dlr_st = "🟢 চালু (প্রোটেক্টেড/রিপেয়ারসহ)" if dlr_on else "🔴 বন্ধ (শুধু ডিরেক্ট অটো-ফরোয়ার্ড)"
+    max_mb = int(p.get("max_video_mb", 0) or 0)
+    mxs_st = f"{max_mb} MB" if max_mb > 0 else "সীমাহীন"
+    bw_used = format_size(int(p.get("reupload_bytes", 0) or 0))
     aj_st = "🟢 চালু" if p.get("auto_join_links", True) else "🔴 বন্ধ"
     arb_st = "🟢 চালু" if p.get("auto_remove_banned", True) else "🔴 বন্ধ"
     amj_st = "🟢 চালু" if p.get("auto_mute_joined", True) else "🔴 বন্ধ"
@@ -5155,19 +5191,29 @@ def get_settings_text(prof_key: str) -> str:
         f"⚙️ <b>ফরোয়ার্ডার সেটিংস</b>\n\n"
         f"🛡️ <b>ডুপ্লিকেট ফিল্টার:</b> {dup_st}\n"
         f"⚡ <b>লাইভ অটো-ফরোয়ার্ড:</b> {auto_st}\n"
+        f"📥 <b>ডাউনলোড-আপলোড (প্রোটেক্টেড ভিডিও):</b> {dlr_st}\n"
+        f"📏 <b>সর্বোচ্চ ভিডিও সাইজ লিমিট:</b> {mxs_st}\n"
+        f"📶 <b>ডাউনলোড-আপলোড ব্যান্ডউইথ খরচ:</b> <code>{bw_used}</code>\n"
         f"🔗 <b>সোর্স লিংক অটো-জয়েন (>৫০ ভিডিও):</b> {aj_st}\n"
         f"🚫 <b>ব্যানড গ্রুপ অটো-ডিলিট:</b> {arb_st}\n"
         f"🔕 <b>নতুন জয়েন অটো-মিউট:</b> {amj_st}\n"
         f"📝 <b>ক্যাপশন মোড:</b> {c_mode}\n"
         f"🎥 <b>মিডিয়া ফিল্টার:</b> {m_flt}\n"
-        f"🔔 <b>লাইভ নোটিফিকেশন:</b> {ntf_st}"
+        f"🔔 <b>লাইভ নোটিফিকেশন:</b> {ntf_st}\n\n"
+        f"💡 <i>যেসব গ্রুপে ডিরেক্ট অটো-ফরোয়ার্ড হয় সেগুলো কোনো ডাটা ছাড়াই চলতে থাকবে। "
+        f"শুধু ডাউনলোড-আপলোড বন্ধ রাখলে রেন্ডারের ব্যান্ডউইথ বাঁচবে।</i>"
     )
 
 def get_settings_buttons(prof_key: str):
     p = get_profile(prof_key)
+    dlr_on = p.get("allow_download_reupload", True)
+    max_mb = int(p.get("max_video_mb", 0) or 0)
+    sz_lbl = f"{max_mb} MB" if max_mb > 0 else "সীমাহীন"
     return [
         [Button.inline("🔴 ডুপ্লিকেট ফিল্টার বন্ধ করুন" if p.get("duplicate_protection", True) else "🟢 ডুপ্লিকেট ফিল্টার চালু করুন", f"tog:{prof_key}:dup".encode())],
         [Button.inline("🔴 অটো-ফরোয়ার্ড বন্ধ করুন" if p.get("auto_forward_enabled", True) else "🟢 অটো-ফরোয়ার্ড চালু করুন", f"tog:{prof_key}:auto".encode())],
+        [Button.inline("🔴 ডাউনলোড-আপলোড বন্ধ করুন" if dlr_on else "🟢 ডাউনলোড-আপলোড চালু করুন", f"tog:{prof_key}:dlr".encode())],
+        [Button.inline(f"📏 সর্বোচ্চ ভিডিও সাইজ: {sz_lbl}", f"tog:{prof_key}:mxs".encode())],
         [Button.inline("🔴 সোর্স অটো-জয়েন বন্ধ করুন" if p.get("auto_join_links", True) else "🟢 সোর্স অটো-জয়েন চালু করুন", f"tog:{prof_key}:ajl".encode())],
         [Button.inline("🔴 ব্যানড অটো-ডিলিট বন্ধ" if p.get("auto_remove_banned", True) else "🟢 ব্যানড অটো-ডিলিট চালু", f"tog:{prof_key}:arb".encode())],
         [Button.inline("🔴 জয়েন অটো-মিউট বন্ধ" if p.get("auto_mute_joined", True) else "🟢 জয়েন অটো-মিউট চালু", f"tog:{prof_key}:amj".encode())],
@@ -5187,6 +5233,10 @@ def build_tools_and_stats_text_and_buttons(prof_key: str) -> tuple[str, list]:
     fwd_n = p.get("forwarded_count", 0)
     ban_logs = p.get("removed_banned_logs", []) or []
     arb_st = "🟢 চালু" if p.get("auto_remove_banned", True) else "🔴 বন্ধ"
+    dlr_st = "🟢 চালু" if p.get("allow_download_reupload", True) else "🔴 বন্ধ"
+    max_mb = int(p.get("max_video_mb", 0) or 0)
+    sz_txt = f"{max_mb} MB" if max_mb > 0 else "সীমাহীন"
+    bw_used = format_size(int(p.get("reupload_bytes", 0) or 0))
     cached_n = len(dialog_caches.get(acc_id, {}).get("list", [])) if acc_id else 0
 
     lines = [
@@ -5195,6 +5245,8 @@ def build_tools_and_stats_text_and_buttons(prof_key: str) -> tuple[str, list]:
         f"📥 <b>সোর্স:</b> <code>{src_n}</code> টি | 📤 <b>টার্গেট:</b> <code>{tgt_n}</code> টি",
         f"🆕 <b>নতুন অটো-জয়েন:</b> <code>{aj_n}</code> টি | 💬 <b>ক্যাশড গ্রুপ:</b> <code>{cached_n}</code> টি",
         f"🎬 <b>মোট ফরোয়ার্ড:</b> <code>{fwd_n}</code> টি | ♻️ <b>ডুপ্লিকেট ক্যাশ:</b> <code>{dup_n}</code> টি",
+        f"📥 <b>ডাউনলোড-আপলোড:</b> {dlr_st} | 📏 <b>সর্বোচ্চ সাইজ:</b> {sz_txt}",
+        f"📶 <b>ডাউনলোড-আপলোড ডেটা খরচ:</b> <code>{bw_used}</code>",
         f"🚫 <b>ব্যানড গ্রুপ অটো-ডিলিট:</b> {arb_st} (মোট ডিলিট রেকর্ড: <code>{len(ban_logs)}</code> টি)",
     ]
 
@@ -5211,10 +5263,14 @@ def build_tools_and_stats_text_and_buttons(prof_key: str) -> tuple[str, list]:
             Button.inline("🔇 সব গ্রুপ মিউট", f"mute_all:{prof_key}:1".encode()),
             Button.inline("🔊 সব গ্রুপ আনমিউট", f"mute_all:{prof_key}:0".encode()),
         ],
+        [Button.inline("🔒 প্রোটেক্টেড সোর্স চেক", f"chk_restr:{prof_key}".encode())],
+        [Button.inline("🚫 প্রোটেক্টেড সোর্স বাদ দিন", f"drop_restr:{prof_key}".encode())],
         [Button.inline("🧹 ব্যানড গ্রুপ চেক ও ডিলিট", f"clean_ban:{prof_key}".encode())],
         [Button.inline("🗑️ ০-ভিডিও গ্রুপ ছাড়ুন (ক্লিনআপ)", f"leave_zero:{prof_key}".encode())],
+        [Button.inline("📉 ব্যান্ডউইথ মিটার রিসেট", f"rst_bw:{prof_key}".encode())],
         [Button.inline("♻️ ডুপ্লিকেট ক্যাশ রিসেট করুন", f"clr_dup:{prof_key}".encode())],
-        [Button.inline("🔄 রিফ্রেশ", f"tools:{prof_key}".encode()), Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
+        [Button.inline("⚙️ সেটিংস", f"cfg:{prof_key}".encode()), Button.inline("🔄 রিফ্রেশ", f"tools:{prof_key}".encode())],
+        [Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
     ]
     return "\n".join(lines), btns
 
@@ -5311,6 +5367,95 @@ async def run_zero_video_cleanup_task(prof_key: str, acc_id: int | None, reply_c
             reply_chat_id, status_msg_id, body,
             buttons=[[Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode()), Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
         )
+    finally:
+        active_bulk_tools.pop(prof_key, None)
+
+async def check_profile_restricted_sources(prof_key: str, acc_id: int | None, uc, drop_restricted: bool = False) -> dict:
+    """Identifies (and optionally drops) content-protected sources that require downloading to Render before upload."""
+    prof = get_profile(prof_key)
+    checked = 0
+    restricted_list = []
+    direct_count = 0
+
+    for sid in list(prof.get("source_ids", [])):
+        canon = to_canonical_id(sid)
+        title = prof.get("source_titles", {}).get(str(sid), str(sid))
+        ent = await get_entity_safe(uc, sid, f"u_{acc_id}") if uc is not None else None
+        if ent is not None:
+            title = getattr(ent, "title", None) or title
+            if getattr(ent, "noforwards", False):
+                restricted_source_chats.add(canon)
+        checked += 1
+        if (ent is not None and getattr(ent, "noforwards", False)) or (canon in restricted_source_chats):
+            restricted_list.append({"id": sid, "canon": canon, "title": title})
+        else:
+            direct_count += 1
+
+    removed = 0
+    if drop_restricted and restricted_list:
+        drop_canons = {x["canon"] for x in restricted_list}
+        before = len(prof.get("source_ids", []))
+        prof["source_ids"] = [s for s in prof.get("source_ids", []) if to_canonical_id(s) not in drop_canons]
+        for x in restricted_list:
+            prof.get("source_titles", {}).pop(str(x["id"]), None)
+        removed = before - len(prof["source_ids"])
+        if removed:
+            save_state()
+
+    return {
+        "checked": checked,
+        "restricted": restricted_list,
+        "direct_count": direct_count,
+        "removed": removed,
+    }
+
+async def run_restricted_source_check_task(
+    prof_key: str, acc_id: int | None, drop_restricted: bool, reply_chat_id: int, status_msg_id: int
+):
+    uc = user_clients.get(acc_id) if acc_id else None
+    try:
+        if uc is None:
+            await bot_client.edit_message(
+                reply_chat_id, status_msg_id,
+                "⚠️ প্রোটেক্টেড সোর্স চেক করতে আপনার টেলিগ্রাম অ্যাকাউন্ট কানেক্ট থাকতে হবে।",
+                buttons=[[Button.inline("📲 অ্যাকাউন্ট কানেক্ট করুন", f"login:{prof_key}".encode())], [Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
+            )
+            return
+        res = await check_profile_restricted_sources(prof_key, acc_id, uc, drop_restricted=drop_restricted)
+        restr = res["restricted"]
+        if drop_restricted:
+            if res["removed"]:
+                names = "\n".join(f"• 🚫 <b>{h(x['title'])}</b>" for x in restr[:15])
+                body = (
+                    f"✅ <b>প্রোটেক্টেড সোর্স বাদ দেওয়া সম্পন্ন!</b>\n\n"
+                    f"🔎 মোট সোর্স যাচাই: <code>{res['checked']}</code> টি\n"
+                    f"🚫 বাদ দেওয়া হয়েছে: <code>{res['removed']}</code> টি (ডাউনলোড-আপলোড লাগত)\n"
+                    f"⚡ সরাসরি অটো-ফরোয়ার্ড সোর্স বাকি: <code>{res['direct_count']}</code> টি\n\n"
+                    f"{names}"
+                )
+            else:
+                body = f"🟢 <b>কোনো প্রোটেক্টেড সোর্স পাওয়া যায়নি!</b>\n\n🔎 মোট <code>{res['checked']}</code> টি সোর্সই সরাসরি ফরোয়ার্ড সাপোর্ট করে।"
+        else:
+            if restr:
+                names = "\n".join(f"• 🔒 <b>{h(x['title'])}</b>" for x in restr[:15])
+                body = (
+                    f"🔍 <b>সোর্স প্রোটেকশন রিপোর্ট</b>\n\n"
+                    f"⚡ <b>ডিরেক্ট অটো-ফরোয়ার্ড (০ ডাটা):</b> <code>{res['direct_count']}</code> টি\n"
+                    f"🔒 <b>প্রোটেক্টেড (ডাউনলোড-আপলোড লাগে):</b> <code>{len(restr)}</code> টি\n\n"
+                    f"{names}\n\n"
+                    f"💡 <i>ব্যান্ডউইথ বাঁচাতে সেটিংস থেকে 'ডাউনলোড-আপলোড' বন্ধ রাখতে পারেন অথবা নিচে থেকে প্রোটেক্টেড সোর্স বাদ দিতে পারেন।</i>"
+                )
+            else:
+                body = (
+                    f"🟢 <b>দারুণ খবর! কোনো প্রোটেক্টেড সোর্স নেই</b>\n\n"
+                    f"🔎 আপনার <code>{res['checked']}</code> টি সোর্স গ্রুপের সবগুলোই সরাসরি অটো-ফরোয়ার্ড হয় (রেন্ডারের কোনো ডাটা খরচ ছাড়াই)।"
+                )
+        btns = []
+        if restr and not drop_restricted:
+            btns.append([Button.inline("🚫 এই প্রোটেক্টেড সোর্সগুলো বাদ দিন", f"drop_restr:{prof_key}".encode())])
+        btns.append([Button.inline("⚙️ সেটিংস", f"cfg:{prof_key}".encode()), Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode())])
+        btns.append([Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())])
+        await bot_client.edit_message(reply_chat_id, status_msg_id, body, buttons=btns)
     finally:
         active_bulk_tools.pop(prof_key, None)
 
@@ -6142,6 +6287,13 @@ async def bot_stats_cmd_handler(event):
     txt, btns = build_tools_and_stats_text_and_buttons(prof_key)
     await event.reply(txt, buttons=btns)
 
+@bot_client.on(events.NewMessage(pattern=r"^/dlmode(?:@autforwbdbot)?$"))
+async def bot_dlmode_cmd_handler(event):
+    if event.out or not await is_operator_authorized(event):
+        return
+    prof_key, _ = await resolve_profile_key_from_chat(event)
+    await event.reply(get_settings_text(prof_key), buttons=get_settings_buttons(prof_key))
+
 # ==================== BOT CALLBACK HANDLER ====================
 
 @bot_client.on(events.CallbackQuery)
@@ -6551,6 +6703,31 @@ async def bot_callback_handler(event):
         await safe_edit_message(event, txt, buttons=btns)
         return
 
+    if cmd in ("chk_restr", "drop_restr"):
+        if prof_key in active_bulk_tools:
+            await event.answer("⚠️ একটি কাজ ইতিমধ্যেই চলছে, একটু অপেক্ষা করুন!", alert=True)
+            return
+        drop_flag = (cmd == "drop_restr")
+        acc_id = profile.get("active_account_id")
+        await event.answer("🔒 প্রোটেক্টেড সোর্স যাচাই হচ্ছে...", alert=False)
+        status_msg = await safe_edit_message(
+            event,
+            "🚫 <b>প্রোটেক্টেড সোর্সগুলো খুঁজে বাদ দেওয়া হচ্ছে...</b>" if drop_flag else "🔒 <b>কোন সোর্সে ডাউনলোড-আপলোড লাগে তা যাচাই করা হচ্ছে...</b>",
+        )
+        msg_id = status_msg.id if status_msg else event.message_id
+        active_bulk_tools[prof_key] = asyncio.create_task(
+            run_restricted_source_check_task(prof_key, acc_id, drop_flag, event.chat_id, msg_id)
+        )
+        return
+
+    if cmd == "rst_bw":
+        profile["reupload_bytes"] = 0
+        save_state()
+        await event.answer("📉 ব্যান্ডউইথ মিটার রিসেট করা হয়েছে!", alert=False)
+        txt, btns = build_tools_and_stats_text_and_buttons(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
     if cmd == "cfg":
         await event.answer()
         await safe_edit_message(event, get_settings_text(prof_key), buttons=get_settings_buttons(prof_key))
@@ -6564,6 +6741,16 @@ async def bot_callback_handler(event):
         elif key == "auto":
             profile["auto_forward_enabled"] = not profile.get("auto_forward_enabled", True)
             await event.answer("⚡ অটো-ফরোয়ার্ড আপডেট হয়েছে!")
+        elif key == "dlr":
+            new_dlr = not profile.get("allow_download_reupload", True)
+            profile["allow_download_reupload"] = new_dlr
+            await event.answer("🟢 ডাউনলোড-আপলোড চালু হয়েছে!" if new_dlr else "🔴 ডাউনলোড-আপলোড বন্ধ হয়েছে (শুধু ডিরেক্ট অটো-ফরোয়ার্ড চলবে)!")
+        elif key == "mxs":
+            choices = [0, 50, 100, 200, 500]
+            cur_mb = int(profile.get("max_video_mb", 0) or 0)
+            nxt_mb = choices[(choices.index(cur_mb) + 1) % len(choices)] if cur_mb in choices else 0
+            profile["max_video_mb"] = nxt_mb
+            await event.answer(f"📏 সর্বোচ্চ ভিডিও সাইজ: {nxt_mb} MB" if nxt_mb else "📏 সর্বোচ্চ ভিডিও সাইজ: সীমাহীন")
         elif key == "cap":
             profile["caption_mode"] = "none" if profile.get("caption_mode", "original") == "original" else "original"
             await event.answer("📝 ক্যাপশন মোড পরিবর্তন হয়েছে!")
