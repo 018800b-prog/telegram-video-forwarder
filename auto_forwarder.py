@@ -150,6 +150,11 @@ def make_default_profile(owner_chat_id: int, account_id: int | None = None, seed
             "auto_mute_joined": True,
             "allow_download_reupload": True,
             "max_video_mb": 0,
+            "min_video_mb": 0,
+            "min_duration_sec": 0,
+            "max_duration_sec": 0,
+            "min_video_quality": 0,
+            "skip_link_videos": False,
             "duplicate_protection": True,
             "notify_on_forward": True,
             "seen_fingerprints": [],
@@ -173,6 +178,11 @@ def make_default_profile(owner_chat_id: int, account_id: int | None = None, seed
         "auto_mute_joined": True,
         "allow_download_reupload": True,
         "max_video_mb": 0,
+        "min_video_mb": 0,
+        "min_duration_sec": 0,
+        "max_duration_sec": 0,
+        "min_video_quality": 0,
+        "skip_link_videos": False,
         "duplicate_protection": True,
         "notify_on_forward": True,
         "seen_fingerprints": [],
@@ -233,6 +243,11 @@ def load_state() -> dict:
         prof.setdefault("auto_mute_joined", True)
         prof.setdefault("allow_download_reupload", True)
         prof.setdefault("max_video_mb", 0)
+        prof.setdefault("min_video_mb", 0)
+        prof.setdefault("min_duration_sec", 0)
+        prof.setdefault("max_duration_sec", 0)
+        prof.setdefault("min_video_quality", 0)
+        prof.setdefault("skip_link_videos", False)
         prof.setdefault("duplicate_protection", True)
         prof.setdefault("notify_on_forward", True)
         prof.setdefault("seen_fingerprints", [])
@@ -338,6 +353,9 @@ active_link_hunts: dict[str, dict] = {}
 # Pending & active Member Username/Phone Exports ("👤 ইউজার নাম আনুন")
 pending_user_exports: dict[int, dict] = {}
 active_user_exports: dict[str, dict] = {}
+# Pending custom filter text input (e.g. custom min/max video duration) & account group cloning tasks
+pending_filter_inputs: dict[int, dict] = {}
+active_group_clones: dict[str, dict] = {}
 # Deferred leave retries for <51 video chats & active mute/cleanup tasks
 pending_leave_chats: list[tuple[int | None, object, str]] = []
 active_bulk_tools: dict[str, dict] = {}
@@ -1059,6 +1077,109 @@ def trigger_sync_stop(prof_key: str, sender_id: int | None = None, chat_id: int 
 
 # ==================== MEDIA FILTER & FINGERPRINT ====================
 
+_BN_DIGITS_TRANS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+_EN_TO_BN_TRANS = str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯")
+
+def format_filter_duration_label(secs: int) -> str:
+    secs = max(0, int(secs or 0))
+    if secs == 0:
+        return "বন্ধ (সব)"
+    if secs < 60:
+        return f"{secs} সেকেন্ড".translate(_EN_TO_BN_TRANS)
+    hrs, rem = divmod(secs, 3600)
+    mins, s = divmod(rem, 60)
+    parts = []
+    if hrs:
+        parts.append(f"{hrs} ঘ.")
+    if mins:
+        parts.append(f"{mins} মি.")
+    if s:
+        parts.append(f"{s} সে.")
+    if len(parts) == 1 and mins and not hrs and not s:
+        return f"{mins} মিনিট".translate(_EN_TO_BN_TRANS)
+    return " ".join(parts).translate(_EN_TO_BN_TRANS)
+
+def parse_duration_input(raw_text: str) -> int | None:
+    """Parses user duration input like '45', '45s', '2m', '1:30', '১ মিনিট', '0' into integer seconds."""
+    if not raw_text:
+        return None
+    s = raw_text.strip().translate(_BN_DIGITS_TRANS).lower()
+    if s in ("0", "off", "none", "বন্ধ", "না", "সব"):
+        return 0
+    if re.fullmatch(r"\d{1,3}:\d{1,2}(:\d{1,2})?", s):
+        segs = [int(x) for x in s.split(":")]
+        if len(segs) == 2:
+            total = segs[0] * 60 + segs[1]
+        else:
+            total = segs[0] * 3600 + segs[1] * 60 + segs[2]
+        return min(total, 86400) if total >= 0 else None
+
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|সে|সেকেন্ড|m|min|mins|minute|minutes|মি|মিনিট|h|hr|hrs|hour|hours|ঘ|ঘণ্টা|ঘন্টা)?", s)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = (m.group(2) or "s").lower()
+    if unit.startswith(("h", "ঘ")):
+        secs = int(round(val * 3600))
+    elif unit.startswith(("m", "মি")):
+        secs = int(round(val * 60))
+    else:
+        secs = int(round(val))
+    if secs < 0 or secs > 86400:
+        return None
+    return secs
+
+def get_video_duration_seconds(message) -> float:
+    """Extracts video duration in seconds from Telethon message document/video attributes."""
+    if not message:
+        return 0.0
+    for doc_src in (getattr(message, "document", None), getattr(getattr(message, "media", None), "document", None)):
+        if doc_src and getattr(doc_src, "attributes", None):
+            for a in doc_src.attributes:
+                dur = getattr(a, "duration", None)
+                if dur is not None:
+                    try:
+                        return max(0.0, float(dur))
+                    except (TypeError, ValueError):
+                        pass
+    vid = getattr(message, "video", None)
+    if vid is not None:
+        for a in getattr(vid, "attributes", None) or []:
+            dur = getattr(a, "duration", None)
+            if dur is not None:
+                try:
+                    return max(0.0, float(dur))
+                except (TypeError, ValueError):
+                    pass
+    f_dur = getattr(getattr(message, "file", None), "duration", None)
+    if f_dur is not None:
+        try:
+            return max(0.0, float(f_dur))
+        except (TypeError, ValueError):
+            pass
+    return 0.0
+
+def get_video_resolution_tuple(message) -> tuple[int, int]:
+    """Extracts (width, height) from video attributes without downloading."""
+    if not message:
+        return 0, 0
+    for doc_src in (getattr(message, "document", None), getattr(getattr(message, "media", None), "document", None)):
+        if doc_src and getattr(doc_src, "attributes", None):
+            for a in doc_src.attributes:
+                if hasattr(a, "w") and hasattr(a, "h"):
+                    return int(getattr(a, "w", 0) or 0), int(getattr(a, "h", 0) or 0)
+    return 0, 0
+
+def message_has_external_link(message) -> bool:
+    """Returns True if message caption contains promotional URLs, t.me links, or @mentions."""
+    txt = getattr(message, "raw_text", None) or getattr(message, "text", None) or ""
+    if txt and re.search(r"(?:https?://|t\.me/|telegram\.me/|@\w{3,})", txt, re.IGNORECASE):
+        return True
+    for ent in getattr(message, "entities", None) or []:
+        if isinstance(ent, (types.MessageEntityUrl, types.MessageEntityTextUrl, types.MessageEntityMention)):
+            return True
+    return False
+
 def is_eligible_media(message, profile: dict) -> bool:
     if not message or not getattr(message, "media", None):
         return False
@@ -1066,19 +1187,44 @@ def is_eligible_media(message, profile: dict) -> bool:
     if is_sticker_message(message):
         return False
 
-    max_mb = int(profile.get("max_video_mb", 0) or 0)
     fsize = getattr(getattr(message, "file", None), "size", 0) or 0
+    max_mb = int(profile.get("max_video_mb", 0) or 0)
     if max_mb > 0 and fsize > max_mb * 1024 * 1024:
         return False
 
+    if profile.get("skip_link_videos", False) and message_has_external_link(message):
+        return False
+
+    is_vid = is_video_message(message)
     m_filter = profile.get("media_filter", "video_only")
-    if m_filter == "all_media":
-        return True
-    # Filter reaction GIFs / tiny silent animated loops (<500 KB) when video_only
-    if getattr(message, "gif", None):
-        if fsize and fsize < 500_000:
+    if m_filter != "all_media":
+        # Filter reaction GIFs / tiny silent animated loops (<500 KB) when video_only
+        if getattr(message, "gif", None) and fsize and fsize < 500_000:
             return False
-    return is_video_message(message)
+        if not is_vid:
+            return False
+
+    if is_vid:
+        min_mb = int(profile.get("min_video_mb", 0) or 0)
+        if min_mb > 0 and fsize > 0 and fsize < min_mb * 1024 * 1024:
+            return False
+
+        min_dur = int(profile.get("min_duration_sec", 0) or 0)
+        max_dur = int(profile.get("max_duration_sec", 0) or 0)
+        if min_dur > 0 or max_dur > 0:
+            dur = get_video_duration_seconds(message)
+            if min_dur > 0 and dur < min_dur:
+                return False
+            if max_dur > 0 and dur > max_dur:
+                return False
+
+        min_q = int(profile.get("min_video_quality", 0) or 0)
+        if min_q > 0:
+            w, h_px = get_video_resolution_tuple(message)
+            if w > 16 and h_px > 16 and min(w, h_px) < min_q:
+                return False
+
+    return True
 
 def get_media_fingerprint(message) -> str:
     if not message or not message.media:
@@ -1643,39 +1789,73 @@ async def apply_mute_all_groups(uc: TelegramClient, acc_id: int | None, mute: bo
 
     return {"ok": True, "updated": updated, "scanned": scanned, "errors": errors, "mode": "mute" if mute else "unmute"}
 
-async def leave_zero_video_groups_for_profile(prof_key: str, acc_id: int | None, uc: TelegramClient) -> dict:
-    """Finds joined groups/channels with 0 real videos (excluding configured Targets) and leaves them cleanly."""
+async def cleanup_low_video_groups_for_profile(
+    prof_key: str, acc_id: int | None, uc: TelegramClient, min_videos: int = 1, progress_cb=None
+) -> dict:
+    """Finds joined groups/channels with fewer than min_videos videos (excluding Targets) and leaves/deletes them cleanly."""
     prof = get_profile(prof_key)
+    min_videos = max(1, int(min_videos or 1))
     tgt_canons = {to_canonical_id(x) for x in prof.get("target_ids", [])}
+    src_canons = {to_canonical_id(x) for x in prof.get("source_ids", [])}
+    aj_canons = {to_canonical_id(x.get("id", 0)) for x in prof.get("auto_joined_groups", []) if x.get("id")}
     items, _ = await scan_account_dialogs(acc_id, force_refresh=False)
+
+    candidates = list(items)
+    seen_c = {to_canonical_id(it.get("id")) for it in candidates if it.get("id")}
+    for sid in list(prof.get("source_ids", [])):
+        if sid and to_canonical_id(sid) not in seen_c:
+            seen_c.add(to_canonical_id(sid))
+            candidates.append({"id": sid, "title": prof.get("source_titles", {}).get(str(sid), str(sid)), "source": "source"})
 
     checked = 0
     left_list: list[dict] = []
-    for item in items:
+    for item in candidates:
         cid = item.get("id")
-        if not cid or to_canonical_id(cid) in tgt_canons:
+        if not cid:
+            continue
+        canon = to_canonical_id(cid)
+        if canon in tgt_canons:
+            continue
+        if item.get("source") == "bot" and canon not in src_canons and canon not in aj_canons:
             continue
         ent = await get_entity_safe(uc, cid, f"u_{acc_id}")
-        if ent is None:
+        if ent is None or isinstance(ent, types.User):
             continue
         checked += 1
+        title = getattr(ent, "title", None) or item.get("title", str(cid))
         try:
-            vid_tot = await count_real_videos_in_chat(uc, ent, min_videos=1)
-        except FloodWaitError:
+            vid_tot = await count_real_videos_in_chat(uc, ent, min_videos=min_videos)
+        except FloodWaitError as fl:
+            record_account_rate_limit(
+                acc_id, "video_count", fl.seconds, "ভিডিও সংখ্যা ফিল্টার চেক",
+                f"<{min_videos} ভিডিও গ্রুপ ফিল্টার করার সময় টেলিগ্রাম লিমিট দিয়েছে", detail=title,
+            )
             break
-        if vid_tot == 0:
-            ok = await leave_chat_verified(uc, ent, acc_id=acc_id, label=item.get("title", str(cid)))
+        if vid_tot < min_videos:
+            ok = await leave_chat_verified(uc, ent, acc_id=acc_id, label=title)
             if ok:
-                canon = to_canonical_id(cid)
                 prof["source_ids"] = [s for s in prof.get("source_ids", []) if to_canonical_id(s) != canon]
                 prof["source_titles"].pop(str(cid), None)
                 prof["auto_joined_groups"] = [aj for aj in prof.get("auto_joined_groups", []) if to_canonical_id(aj.get("id", 0)) != canon]
-                left_list.append({"id": cid, "title": item.get("title", str(cid))})
+                if acc_id and acc_id in dialog_caches:
+                    dialog_caches[acc_id]["list"] = [
+                        d for d in dialog_caches[acc_id].get("list", []) if to_canonical_id(d.get("id")) != canon
+                    ]
+                left_list.append({"id": cid, "title": title, "videos": vid_tot})
+        if progress_cb and (checked % 5 == 0 or len(left_list) > 0):
+            try:
+                await progress_cb(checked, len(left_list))
+            except Exception:
+                pass
         await asyncio.sleep(0.25)
 
     if left_list:
         save_state()
-    return {"checked": checked, "left": left_list}
+    return {"checked": checked, "left": left_list, "min_videos": min_videos}
+
+async def leave_zero_video_groups_for_profile(prof_key: str, acc_id: int | None, uc: TelegramClient) -> dict:
+    """Finds joined groups/channels with 0 real videos (excluding configured Targets) and leaves them cleanly."""
+    return await cleanup_low_video_groups_for_profile(prof_key, acc_id, uc, min_videos=1)
 
 async def maintenance_cleanup_worker():
     """Retries deferred zero-video chat leaves and periodically sweeps banned groups safely."""
@@ -5068,6 +5248,29 @@ def get_account_badge(profile: dict) -> str:
         return f"🟢 <b>{h(name)}</b>{h(p_str)}"
     return "🟠 সংযুক্ত নয় (শুধুমাত্র বট-অ্যাডমিন চ্যাট)"
 
+def get_filter_summary_badge(profile: dict, short: bool = False) -> str:
+    tags = []
+    min_d = int(profile.get("min_duration_sec", 0) or 0)
+    max_d = int(profile.get("max_duration_sec", 0) or 0)
+    min_mb = int(profile.get("min_video_mb", 0) or 0)
+    max_mb = int(profile.get("max_video_mb", 0) or 0)
+    min_q = int(profile.get("min_video_quality", 0) or 0)
+    if min_d > 0:
+        tags.append(f"⏱️ ≥{format_filter_duration_label(min_d)}")
+    if max_d > 0:
+        tags.append(f"⏳ ≤{format_filter_duration_label(max_d)}")
+    if min_mb > 0:
+        tags.append(f"📏 ≥{min_mb}MB")
+    if max_mb > 0:
+        tags.append(f"📦 ≤{max_mb}MB")
+    if min_q > 0:
+        tags.append(f"📺 {min_q}p+")
+    if profile.get("skip_link_videos", False):
+        tags.append("🔗 লিংক-ব্লক")
+    if not tags:
+        return "" if short else "সব ভিডিও (কোনো বাধা নেই)"
+    return tags[0] if short else " | ".join(tags)
+
 def get_main_menu_text(prof_key: str) -> str:
     profile = get_profile(prof_key)
     s_ids = profile.get("source_ids", [])
@@ -5089,6 +5292,7 @@ def get_main_menu_text(prof_key: str) -> str:
     dlr_st = "🟢 চালু" if profile.get("allow_download_reupload", True) else "🔴 বন্ধ (শুধু ডিরেক্ট)"
     max_mb = int(profile.get("max_video_mb", 0) or 0)
     sz_txt = f"{max_mb} MB" if max_mb > 0 else "সীমাহীন"
+    flt_txt = get_filter_summary_badge(profile, short=False)
     f_count = profile.get("forwarded_count", 0)
 
     warn = ""
@@ -5105,6 +5309,7 @@ def get_main_menu_text(prof_key: str) -> str:
         f"📤 <b>টার্গেট ({len(t_ids)}টি):</b> {t_disp}\n"
         f"🛡️ <b>ডুপ্লিকেট ফিল্টার:</b> {dup_st} | ⚡ <b>লাইভ:</b> {auto_st}\n"
         f"📥 <b>ডাউনলোড-আপলোড:</b> {dlr_st} | 📏 <b>সাইজ:</b> {sz_txt}\n"
+        f"🎛️ <b>ভিডিও ফিল্টার:</b> {h(flt_txt)}\n"
         f"📝 <b>ক্যাপশন:</b> {c_mode} | 📊 <b>মোট ফরোয়ার্ড:</b> <code>{f_count}</code> টি"
         f"{warn}\n"
         f"👇 <b>শুধুমাত্র নিচের বাটনে চাপুন:</b>"
@@ -5128,6 +5333,9 @@ def get_main_menu_buttons(prof_key: str, is_private: bool = True):
         else:
             rows.append([Button.url("📲 ইনবক্সে অ্যাকাউন্ট কানেক্ট করুন", "https://t.me/autforwbdbot?start=login")])
 
+    flt_short = get_filter_summary_badge(profile, short=True)
+    flt_btn_lbl = f"🎛️ ফিল্টার ({flt_short})" if flt_short else "🎛️ ফিল্টার ও <৫০ গ্রুপ ক্লিন"
+
     rows.extend([
         [Button.inline(f"📥 সোর্স গ্রুপ ম্যানেজার ({len(profile.get('source_ids', []))}টি)", f"src_pg:{prof_key}:0".encode())],
         [Button.inline(f"📤 টার্গেট গ্রুপ ম্যানেজার ({len(profile.get('target_ids', []))}টি)", f"tgt_pg:{prof_key}:0".encode())],
@@ -5137,6 +5345,10 @@ def get_main_menu_buttons(prof_key: str, is_private: bool = True):
             Button.inline("🔄 ৫০টি সিঙ্ক", f"sync:{prof_key}:50".encode()),
             Button.inline("🔄 ২০০টি সিঙ্ক", f"sync:{prof_key}:200".encode()),
             Button.inline("🔄 ৫০০টি সিঙ্ক", f"sync:{prof_key}:500".encode()),
+        ],
+        [
+            Button.inline(flt_btn_lbl, f"flt:{prof_key}".encode()),
+            Button.inline("🔄 গ্রুপ ক্লোন (অ্যাকাউন্ট→অ্যাকাউন্ট)", f"xg_menu:{prof_key}".encode()),
         ],
         [
             Button.inline("🔍 লিংক খুজা", f"hunt:{prof_key}".encode()),
@@ -5170,6 +5382,85 @@ def get_main_menu_buttons(prof_key: str, is_private: bool = True):
         [Button.inline("🔄 ড্যাশবোর্ড রিফ্রেশ", f"home:{prof_key}".encode())],
     ])
     return rows
+
+def build_filter_menu_text_and_buttons(prof_key: str) -> tuple[str, list]:
+    p = get_profile(prof_key)
+    min_d = int(p.get("min_duration_sec", 0) or 0)
+    max_d = int(p.get("max_duration_sec", 0) or 0)
+    min_mb = int(p.get("min_video_mb", 0) or 0)
+    max_mb = int(p.get("max_video_mb", 0) or 0)
+    min_q = int(p.get("min_video_quality", 0) or 0)
+    skip_lnk = bool(p.get("skip_link_videos", False))
+    m_flt = "শুধুমাত্র ভিডিও" if p.get("media_filter", "video_only") == "video_only" else "সব মিডিয়া (ভিডিও + ফটো)"
+
+    min_d_st = f"🟢 {format_filter_duration_label(min_d)} বা বেশি" if min_d > 0 else "⚪ বন্ধ (সব ডিউরেশন)"
+    max_d_st = f"🟢 {format_filter_duration_label(max_d)} পর্যন্ত" if max_d > 0 else "⚪ সীমাহীন"
+    min_sz_st = f"🟢 {min_mb} MB+" if min_mb > 0 else "⚪ বন্ধ"
+    max_sz_st = f"🟢 {max_mb} MB পর্যন্ত" if max_mb > 0 else "⚪ সীমাহীন"
+    q_st = f"🟢 {min_q}p+ HD" if min_q > 0 else "⚪ সব কোয়ালিটি"
+    lnk_st = "🟢 চালু (লিংক থাকলে স্কিপ)" if skip_lnk else "🔴 বন্ধ"
+
+    text = (
+        f"🎛️ <b>স্মার্ট ভিডিও ফিল্টার ও গ্রুপ ক্লিনআপ</b>\n\n"
+        f"👤 <b>অ্যাকাউন্ট:</b> {get_account_badge(p)}\n\n"
+        f"⏱️ <b>মিনিমাম ডিউরেশন:</b> {min_d_st}\n"
+        f"<i>   ↳ সেট করা সময়ের নিচের কোনো ভিডিও ফরোয়ার্ড হবে না।</i>\n"
+        f"⏳ <b>ম্যাক্সিমাম ডিউরেশন:</b> {max_d_st}\n"
+        f"📏 <b>ভিডিও সাইজ রেঞ্জ:</b> মিনিমাম {min_sz_st} | সর্বোচ্চ {max_sz_st}\n"
+        f"📺 <b>ভিডিও কোয়ালিটি:</b> {q_st}\n"
+        f"🔗 <b>লিংক-ক্যাপশন স্কিপ:</b> {lnk_st}\n"
+        f"🎥 <b>মিডিয়া মোড:</b> {m_flt}\n\n"
+        f"👇 <b>প্রিসেট বেছে নিন অথবা নিজের মতো কাস্টম সময় সেট করুন:</b>"
+    )
+
+    def _d_btn(label: str, sec: int):
+        mark = "✅ " if min_d == sec else ""
+        return Button.inline(f"{mark}{label}", f"f_dur:{prof_key}:{sec}".encode())
+
+    max_d_lbl = format_filter_duration_label(max_d) if max_d > 0 else "সীমাহীন"
+    min_mb_lbl = f"{min_mb} MB" if min_mb > 0 else "বন্ধ"
+    max_mb_lbl = f"{max_mb} MB" if max_mb > 0 else "সীমাহীন"
+    q_lbl = f"{min_q}p+" if min_q > 0 else "সব"
+
+    btns = [
+        [
+            _d_btn("সব ভিডিও (০)", 0),
+            _d_btn("৩০ সে.", 30),
+            _d_btn("১ মি.", 60),
+        ],
+        [
+            _d_btn("২ মি.", 120),
+            _d_btn("৫ মি.", 300),
+            _d_btn("১০ মি.", 600),
+        ],
+        [
+            Button.inline("✍️ কাস্টম মিনিমাম সময়", f"f_c_dur:{prof_key}:min".encode()),
+            Button.inline("✍️ কাস্টম সর্বোচ্চ সময়", f"f_c_dur:{prof_key}:max".encode()),
+        ],
+        [
+            Button.inline(f"⏳ সর্বোচ্চ সময়: {max_d_lbl}", f"f_mdur:{prof_key}".encode()),
+            Button.inline(f"📺 কোয়ালিটি: {q_lbl}", f"f_qual:{prof_key}".encode()),
+        ],
+        [
+            Button.inline(f"📏 মিনিমাম সাইজ: {min_mb_lbl}", f"f_mns:{prof_key}".encode()),
+            Button.inline(f"📦 সর্বোচ্চ সাইজ: {max_mb_lbl}", f"f_mxs:{prof_key}".encode()),
+        ],
+        [
+            Button.inline("🔗 লিংক-ক্যাপশন স্কিপ: চালু" if skip_lnk else "🔗 লিংক-ক্যাপশন স্কিপ: বন্ধ", f"f_slnk:{prof_key}".encode()),
+            Button.inline("🎥 শুধু ভিডিও" if p.get("media_filter") != "video_only" else "📁 সব মিডিয়া", f"f_flt:{prof_key}".encode()),
+        ],
+        [Button.inline("🗑️ <৫০ ভিডিও গ্রুপ ডিলিট (১ ক্লিক)", f"clean_lt:{prof_key}:50".encode())],
+        [
+            Button.inline("🗑️ <১০ ভিডিও গ্রুপ", f"clean_lt:{prof_key}:10".encode()),
+            Button.inline("🗑️ ০-ভিডিও গ্রুপ ছাড়ুন", f"leave_zero:{prof_key}".encode()),
+        ],
+        [
+            Button.inline("♻️ সব ফিল্টার রিসেট", f"rst_flt:{prof_key}".encode()),
+            Button.inline("⚙️ সেটিংস", f"cfg:{prof_key}".encode()),
+        ],
+        [Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
+    ]
+    return text, btns
 
 def get_settings_text(prof_key: str) -> str:
     p = get_profile(prof_key)
@@ -5237,6 +5528,7 @@ def build_tools_and_stats_text_and_buttons(prof_key: str) -> tuple[str, list]:
     max_mb = int(p.get("max_video_mb", 0) or 0)
     sz_txt = f"{max_mb} MB" if max_mb > 0 else "সীমাহীন"
     bw_used = format_size(int(p.get("reupload_bytes", 0) or 0))
+    flt_txt = get_filter_summary_badge(p, short=False)
     cached_n = len(dialog_caches.get(acc_id, {}).get("list", [])) if acc_id else 0
 
     lines = [
@@ -5245,6 +5537,7 @@ def build_tools_and_stats_text_and_buttons(prof_key: str) -> tuple[str, list]:
         f"📥 <b>সোর্স:</b> <code>{src_n}</code> টি | 📤 <b>টার্গেট:</b> <code>{tgt_n}</code> টি",
         f"🆕 <b>নতুন অটো-জয়েন:</b> <code>{aj_n}</code> টি | 💬 <b>ক্যাশড গ্রুপ:</b> <code>{cached_n}</code> টি",
         f"🎬 <b>মোট ফরোয়ার্ড:</b> <code>{fwd_n}</code> টি | ♻️ <b>ডুপ্লিকেট ক্যাশ:</b> <code>{dup_n}</code> টি",
+        f"🎛️ <b>ভিডিও ফিল্টার:</b> {h(flt_txt)}",
         f"📥 <b>ডাউনলোড-আপলোড:</b> {dlr_st} | 📏 <b>সর্বোচ্চ সাইজ:</b> {sz_txt}",
         f"📶 <b>ডাউনলোড-আপলোড ডেটা খরচ:</b> <code>{bw_used}</code>",
         f"🚫 <b>ব্যানড গ্রুপ অটো-ডিলিট:</b> {arb_st} (মোট ডিলিট রেকর্ড: <code>{len(ban_logs)}</code> টি)",
@@ -5263,13 +5556,18 @@ def build_tools_and_stats_text_and_buttons(prof_key: str) -> tuple[str, list]:
             Button.inline("🔇 সব গ্রুপ মিউট", f"mute_all:{prof_key}:1".encode()),
             Button.inline("🔊 সব গ্রুপ আনমিউট", f"mute_all:{prof_key}:0".encode()),
         ],
+        [Button.inline("🗑️ <৫০ ভিডিও গ্রুপ ডিলিট (১ ক্লিক)", f"clean_lt:{prof_key}:50".encode())],
         [Button.inline("🔒 প্রোটেক্টেড সোর্স চেক", f"chk_restr:{prof_key}".encode())],
         [Button.inline("🚫 প্রোটেক্টেড সোর্স বাদ দিন", f"drop_restr:{prof_key}".encode())],
         [Button.inline("🧹 ব্যানড গ্রুপ চেক ও ডিলিট", f"clean_ban:{prof_key}".encode())],
         [Button.inline("🗑️ ০-ভিডিও গ্রুপ ছাড়ুন (ক্লিনআপ)", f"leave_zero:{prof_key}".encode())],
         [Button.inline("📉 ব্যান্ডউইথ মিটার রিসেট", f"rst_bw:{prof_key}".encode())],
         [Button.inline("♻️ ডুপ্লিকেট ক্যাশ রিসেট করুন", f"clr_dup:{prof_key}".encode())],
-        [Button.inline("⚙️ সেটিংস", f"cfg:{prof_key}".encode()), Button.inline("🔄 রিফ্রেশ", f"tools:{prof_key}".encode())],
+        [
+            Button.inline("🎛️ ফিল্টার", f"flt:{prof_key}".encode()),
+            Button.inline("⚙️ সেটিংস", f"cfg:{prof_key}".encode()),
+            Button.inline("🔄 রিফ্রেশ", f"tools:{prof_key}".encode()),
+        ],
         [Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
     ]
     return "\n".join(lines), btns
@@ -5342,33 +5640,68 @@ async def run_banned_cleanup_task(prof_key: str, reply_chat_id: int, status_msg_
     finally:
         active_bulk_tools.pop(prof_key, None)
 
-async def run_zero_video_cleanup_task(prof_key: str, acc_id: int | None, reply_chat_id: int, status_msg_id: int):
+async def run_low_video_cleanup_task(
+    prof_key: str, acc_id: int | None, min_videos: int, reply_chat_id: int, status_msg_id: int
+):
     uc = user_clients.get(acc_id) if acc_id else None
+    min_videos = max(1, int(min_videos or 1))
+    lbl = "০-ভিডিও" if min_videos == 1 else f"<{min_videos} ভিডিও"
     try:
         if uc is None:
             await bot_client.edit_message(
                 reply_chat_id, status_msg_id,
-                "⚠️ ০-ভিডিও গ্রুপ যাচাই করতে অ্যাকাউন্ট কানেক্ট থাকতে হবে।",
+                f"⚠️ {lbl} গ্রুপ যাচাই করতে অ্যাকাউন্ট কানেক্ট থাকতে হবে।",
                 buttons=[[Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
             )
             return
-        res = await leave_zero_video_groups_for_profile(prof_key, acc_id, uc)
+
+        last_upd = 0.0
+        async def _prog(chk, del_n):
+            nonlocal last_upd
+            if time.monotonic() - last_upd < 3.0:
+                return
+            last_upd = time.monotonic()
+            try:
+                await bot_client.edit_message(
+                    reply_chat_id, status_msg_id,
+                    f"🗑️ <b>{lbl} গ্রুপ ফিল্টার ও ডিলিট চলছে...</b>\n\n"
+                    f"🔎 যাচাই হয়েছে: <code>{chk}</code> টি | 🚪 ডিলিট/লিভ: <code>{del_n}</code> টি\n"
+                    f"🛡️ <i>আপনার সেট করা টার্গেট গ্রুপগুলো নিরাপদ রাখা হয়েছে।</i>",
+                )
+            except Exception:
+                pass
+
+        res = await cleanup_low_video_groups_for_profile(prof_key, acc_id, uc, min_videos=min_videos, progress_cb=_prog)
         left_list = res.get("left", [])
         if left_list:
-            names = "\n".join(f"• 🚪 {h(x['title'])}" for x in left_list[:15])
+            names = "\n".join(
+                f"• 🚪 <b>{h(x['title'])}</b> ({x.get('videos', 0)}টি ভিডিও)"
+                for x in left_list[:15]
+            )
+            more = f"\n<i>... এবং আরও {len(left_list) - 15}টি</i>" if len(left_list) > 15 else ""
             body = (
-                f"✅ <b>০-ভিডিও গ্রুপ ক্লিনআপ সম্পন্ন!</b>\n\n"
-                f"🔎 মোট যাচাই: <code>{res['checked']}</code> টি | 🚪 লিভ করা হয়েছে: <code>{len(left_list)}</code> টি\n\n"
-                f"{names}"
+                f"✅ <b>{lbl} গ্রুপ ক্লিনআপ সম্পন্ন!</b>\n\n"
+                f"🔎 মোট যাচাই: <code>{res['checked']}</code> টি | 🚪 ডিলিট/লিভ করা হয়েছে: <code>{len(left_list)}</code> টি\n\n"
+                f"{names}{more}"
             )
         else:
-            body = f"🟢 <b>কোনো ০-ভিডিও গ্রুপ পাওয়া যায়নি!</b>\n\n🔎 মোট <code>{res['checked']}</code> টি গ্রুপ যাচাই করা হয়েছে (আপনার টার্গেট গ্রুপগুলো নিরাপদ রাখা হয়েছে)।"
+            body = (
+                f"🟢 <b>কোনো {lbl} গ্রুপ পাওয়া যায়নি!</b>\n\n"
+                f"🔎 মোট <code>{res['checked']}</code> টি গ্রুপ যাচাই করা হয়েছে "
+                f"(আপনার টার্গেট গ্রুপগুলো নিরাপদ রাখা হয়েছে)।"
+            )
         await bot_client.edit_message(
             reply_chat_id, status_msg_id, body,
-            buttons=[[Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode()), Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
+            buttons=[
+                [Button.inline("🎛️ ফিল্টার মেনু", f"flt:{prof_key}".encode()), Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode())],
+                [Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
+            ],
         )
     finally:
         active_bulk_tools.pop(prof_key, None)
+
+async def run_zero_video_cleanup_task(prof_key: str, acc_id: int | None, reply_chat_id: int, status_msg_id: int):
+    await run_low_video_cleanup_task(prof_key, acc_id, 1, reply_chat_id, status_msg_id)
 
 async def check_profile_restricted_sources(prof_key: str, acc_id: int | None, uc, drop_restricted: bool = False) -> dict:
     """Identifies (and optionally drops) content-protected sources that require downloading to Render before upload."""
@@ -5458,6 +5791,389 @@ async def run_restricted_source_check_task(
         await bot_client.edit_message(reply_chat_id, status_msg_id, body, buttons=btns)
     finally:
         active_bulk_tools.pop(prof_key, None)
+
+def get_active_group_clone(prof_key: str) -> dict:
+    prof_key = str(prof_key)
+    if prof_key not in active_group_clones:
+        active_group_clones[prof_key] = {
+            "running": False,
+            "should_stop": False,
+            "task": None,
+            "joined": 0,
+            "checked": 0,
+        }
+    return active_group_clones[prof_key]
+
+def _extract_invite_hash_from_url(lnk: str) -> str | None:
+    if not lnk:
+        return None
+    links, _ = _scan_links_in_blobs([lnk])
+    for ck, _ in links:
+        if ck.startswith("inv:"):
+            return ck.split(":", 1)[1]
+    return None
+
+async def _resolve_join_link_or_username(src_client: TelegramClient, ent) -> tuple[str | None, str | None]:
+    """Extracts a joinable public @username or invite hash from an entity on the source account."""
+    if ent is None or isinstance(ent, types.User):
+        return None, None
+    uname = getattr(ent, "username", None)
+    if not uname:
+        for uobj in getattr(ent, "usernames", None) or []:
+            if getattr(uobj, "active", True) and getattr(uobj, "username", None):
+                uname = uobj.username
+                break
+    if uname:
+        return "username", str(uname).lstrip("@")
+
+    # Try full chat exported invite (for admins/owners or chats exposing invite link)
+    try:
+        full_obj = None
+        if isinstance(ent, types.Channel):
+            full_obj = await src_client(functions.channels.GetFullChannelRequest(ent))
+        elif isinstance(ent, types.Chat):
+            full_obj = await src_client(functions.messages.GetFullChatRequest(ent.id))
+        exp = getattr(getattr(full_obj, "full_chat", None), "exported_invite", None)
+        h_code = _extract_invite_hash_from_url(getattr(exp, "link", None) or "")
+        if h_code:
+            return "invite", h_code
+    except Exception:
+        pass
+
+    # If user is creator or has invite_users admin permission, try exporting invite link
+    is_admin_inv = bool(getattr(ent, "creator", False))
+    ar = getattr(ent, "admin_rights", None)
+    if ar and getattr(ar, "invite_users", False):
+        is_admin_inv = True
+    if is_admin_inv:
+        try:
+            exp_new = await src_client(functions.messages.ExportChatInviteRequest(ent))
+            h_code = _extract_invite_hash_from_url(getattr(exp_new, "link", None) or "")
+            if h_code:
+                return "invite", h_code
+        except Exception:
+            pass
+
+    return None, None
+
+async def _join_single_target_chat(
+    tgt_client: TelegramClient,
+    tgt_acc_id: int,
+    kind: str,
+    val: str,
+    label: str,
+    auto_mute: bool = True,
+) -> tuple[str, object]:
+    for attempt in range(2):
+        try:
+            if kind == "username":
+                res = await tgt_client(functions.channels.JoinChannelRequest(val))
+            else:
+                res = await tgt_client(functions.messages.ImportChatInviteRequest(val))
+            joined_ent = None
+            chats_l = getattr(res, "chats", None) or []
+            if chats_l:
+                joined_ent = chats_l[0]
+            if auto_mute and joined_ent is not None:
+                await mute_single_chat(tgt_client, joined_ent, mute=True)
+            return "joined", joined_ent
+        except UserAlreadyParticipantError:
+            return "already", label
+        except tl_errors.InviteRequestSentError:
+            return "pending_approval", label
+        except tl_errors.ChannelsTooMuchError as ctm:
+            record_account_rate_limit(
+                tgt_acc_id, "too_many_channels", 0, "সর্বোচ্চ চ্যানেল জয়েন সীমা",
+                "টার্গেট অ্যাকাউন্টের সর্বোচ্চ চ্যানেল জয়েন সীমা পূর্ণ হয়ে গেছে", detail=label, sticky=True,
+            )
+            classify_and_record_account_error(tgt_acc_id, ctm, detail=label)
+            return "too_many_channels", label
+        except FloodWaitError as fl:
+            bkt = "join_channel" if kind == "username" else "import_invite"
+            record_account_rate_limit(
+                tgt_acc_id, bkt, fl.seconds, "গ্রুপ ক্লোন জয়েন",
+                "অন্য অ্যাকাউন্ট থেকে একসাথে বেশি গ্রুপ জয়েন করায় টেলিগ্রাম সাময়িক বিরতি দিয়েছে", detail=label,
+            )
+            if fl.seconds <= 60 and attempt == 0:
+                await asyncio.sleep(fl.seconds + 2)
+                continue
+            return "flood", fl.seconds
+        except (
+            ChannelPrivateError,
+            tl_errors.InviteHashExpiredError,
+            tl_errors.InviteHashInvalidError,
+            tl_errors.UsernameInvalidError,
+            tl_errors.UsernameNotOccupiedError,
+            tl_errors.UserBannedInChannelError,
+            ValueError,
+        ) as exc:
+            return "failed", type(exc).__name__
+        except Exception as exc:
+            classify_and_record_account_error(tgt_acc_id, exc, detail=label)
+            return "failed", type(exc).__name__
+    return "failed", "retry_exhausted"
+
+async def clone_account_groups_to_target(
+    prof_key: str,
+    src_acc_id: int,
+    tgt_acc_id: int,
+    progress_cb=None,
+    should_stop_fn=None,
+) -> dict:
+    """Clones/auto-joins all accessible joined groups/channels from src_acc_id onto tgt_acc_id."""
+    prof = get_profile(prof_key)
+    src_client = user_clients.get(src_acc_id)
+    tgt_client = user_clients.get(tgt_acc_id)
+    if src_client is None or tgt_client is None:
+        return {"ok": False, "error": "সোর্স ও টার্গেট দুটি অ্যাকাউন্টই কানেক্ট থাকতে হবে।"}
+    if src_acc_id == tgt_acc_id:
+        return {"ok": False, "error": "সোর্স ও টার্গেট একই অ্যাকাউন্ট হতে পারবে না।"}
+
+    src_items, _ = await scan_account_dialogs(src_acc_id, force_refresh=True)
+    tgt_items, _ = await scan_account_dialogs(tgt_acc_id, force_refresh=True)
+
+    src_chats = [it for it in src_items if it.get("source") != "bot"] or list(src_items)
+    tgt_canons = {to_canonical_id(it["id"]) for it in tgt_items if it.get("id") and it.get("source") != "bot"}
+
+    auto_mute = prof.get("auto_mute_joined", True)
+    joined_titles: list[str] = []
+    private_titles: list[str] = []
+    pending_titles: list[str] = []
+    already_count = 0
+    failed_count = 0
+    checked_count = 0
+    stopped_reason = ""
+    actual_joins_since_rest = 0
+
+    for idx, item in enumerate(src_chats, 1):
+        if should_stop_fn and should_stop_fn():
+            stopped_reason = "ইউজারের নির্দেশে থামানো হয়েছে"
+            break
+        cid = item.get("id")
+        if not cid:
+            continue
+        title = item.get("title", str(cid))
+        checked_count = idx
+
+        if to_canonical_id(cid) in tgt_canons:
+            already_count += 1
+            if progress_cb and idx % 10 == 0:
+                await progress_cb(checked_count, len(src_chats), len(joined_titles), already_count)
+            continue
+
+        ent = await get_entity_safe(src_client, cid, f"u_{src_acc_id}")
+        kind, val = await _resolve_join_link_or_username(src_client, ent)
+        if not kind or not val:
+            private_titles.append(title)
+            if progress_cb and idx % 5 == 0:
+                await progress_cb(checked_count, len(src_chats), len(joined_titles), already_count)
+            continue
+
+        status, extra = await _join_single_target_chat(
+            tgt_client, tgt_acc_id, kind, val, title, auto_mute=auto_mute
+        )
+        if status == "joined":
+            joined_titles.append(title)
+            tgt_canons.add(to_canonical_id(cid))
+            actual_joins_since_rest += 1
+        elif status == "already":
+            already_count += 1
+            tgt_canons.add(to_canonical_id(cid))
+        elif status == "pending_approval":
+            pending_titles.append(title)
+        elif status == "too_many_channels":
+            stopped_reason = "টার্গেট অ্যাকাউন্টে সর্বোচ্চ চ্যানেল জয়েন সীমা পূর্ণ"
+            break
+        elif status == "flood":
+            stopped_reason = f"টেলিগ্রাম জয়েন রেট-লিমিট ({format_duration_bn(int(extra or 0))})"
+            break
+        else:
+            failed_count += 1
+
+        if progress_cb:
+            await progress_cb(checked_count, len(src_chats), len(joined_titles), already_count)
+
+        if status == "joined":
+            if actual_joins_since_rest >= 15:
+                actual_joins_since_rest = 0
+                await asyncio.sleep(6.0)
+            else:
+                await asyncio.sleep(2.2)
+
+    if joined_titles:
+        try:
+            await scan_account_dialogs(tgt_acc_id, force_refresh=True)
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "total": len(src_chats),
+        "checked": checked_count,
+        "joined": len(joined_titles),
+        "joined_titles": joined_titles,
+        "already": already_count,
+        "skipped_private": len(private_titles),
+        "private_titles": private_titles,
+        "pending_approval": len(pending_titles),
+        "failed": failed_count,
+        "stopped_reason": stopped_reason,
+    }
+
+def build_group_clone_menu_text_and_buttons(
+    prof_key: str, sender_id: int | None = None, selected_src_acc_id: int | None = None
+) -> tuple[str, list]:
+    prof = get_profile(prof_key)
+    clone_st = get_active_group_clone(prof_key)
+    if clone_st["running"]:
+        return (
+            f"🔄 <b>অ্যাকাউন্ট → অ্যাকাউন্ট গ্রুপ জয়েন চলছে...</b>\n\n"
+            f"📊 অগ্রগতি: <code>{clone_st['checked']}</code> টি যাচাই | ✅ নতুন জয়েন: <code>{clone_st['joined']}</code> টি\n\n"
+            f"🛑 থামাতে চাইলে নিচের বাটনে চাপুন:",
+            [
+                [Button.inline("🛑 গ্রুপ ক্লোন থামান", f"xg_stop:{prof_key}".encode())],
+                [Button.inline("🔄 রিফ্রেশ", f"xg_menu:{prof_key}".encode()), Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
+            ],
+        )
+
+    connected_accs = []
+    for uid_str, acc in app_state.get("accounts", {}).items():
+        uid_int = int(uid_str)
+        if uid_int not in user_clients:
+            continue
+        if sender_id and sender_id != DEFAULT_OWNER_ID and str(uid_int) != str(sender_id) and str(uid_int) != str(prof.get("active_account_id")):
+            continue
+        connected_accs.append((uid_int, acc.get("name", uid_str), acc.get("phone", "")))
+
+    if len(connected_accs) < 2:
+        cur_txt = connected_accs[0][1] if connected_accs else "কোনো অ্যাকাউন্ট কানেক্ট নেই"
+        return (
+            "🔄 <b>এক অ্যাকাউন্টের সব গ্রুপ অন্য অ্যাকাউন্টে অটো-জয়েন</b>\n\n"
+            f"📌 <b>বর্তমান কানেক্টেড অ্যাকাউন্ট ({len(connected_accs)}টি):</b> {h(cur_txt)}\n\n"
+            "⚠️ <i>অন্য অ্যাকাউন্টে সব গ্রুপ অটো-জয়েন করাতে কমপক্ষে <b>২টি টেলিগ্রাম অ্যাকাউন্ট</b> বটে কানেক্ট থাকতে হবে।</i>\n\n"
+            "নিচে থেকে দ্বিতীয় অ্যাকাউন্টটি কানেক্ট করুন, তারপর ১ ক্লিকেই সব গ্রুপ কপি-জয়েন হয়ে যাবে:",
+            [
+                [Button.inline("➕ আরেকটি অ্যাকাউন্ট কানেক্ট করুন", f"login:{prof_key}".encode())],
+                [Button.inline("👤 অ্যাকাউন্ট ম্যানেজার", f"acc:{prof_key}".encode()), Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
+            ],
+        )
+
+    src_id = selected_src_acc_id if any(u == selected_src_acc_id for u, _, _ in connected_accs) else (
+        prof.get("active_account_id") if any(u == prof.get("active_account_id") for u, _, _ in connected_accs) else connected_accs[0][0]
+    )
+    src_name = next((n for u, n, _ in connected_accs if u == src_id), str(src_id))
+    src_cnt = len([it for it in dialog_caches.get(src_id, {}).get("list", []) if it.get("source") != "bot"])
+
+    btns = []
+    if len(connected_accs) > 2:
+        src_row = []
+        for u, n, _ in connected_accs:
+            mark = "✅ " if u == src_id else ""
+            src_row.append(Button.inline(f"📤 সোর্স: {mark}{n[:12]}", f"xg_src:{prof_key}:{u}".encode()))
+            if len(src_row) == 2:
+                btns.append(src_row)
+                src_row = []
+        if src_row:
+            btns.append(src_row)
+    else:
+        other_u = next(u for u, _, _ in connected_accs if u != src_id)
+        btns.append([Button.inline("🔁 সোর্স ↔️ টার্গেট অদলবদল করুন", f"xg_src:{prof_key}:{other_u}".encode())])
+
+    for u, n, _ in connected_accs:
+        if u == src_id:
+            continue
+        btns.append([Button.inline(f"🚀 টার্গেট: {n[:18]} (১ ক্লিকে অটো জয়েন শুরু)", f"xg_go:{prof_key}:{src_id}:{u}".encode())])
+
+    btns.append([Button.inline("➕ আরও অ্যাকাউন্ট কানেক্ট", f"login:{prof_key}".encode()), Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())])
+    src_cnt_txt = f" (~<code>{src_cnt}</code>টি গ্রুপ ক্যাশড)" if src_cnt else ""
+    text = (
+        "🔄 <b>এক অ্যাকাউন্টের সব গ্রুপ অন্য অ্যাকাউন্টে অটো-জয়েন</b>\n\n"
+        f"📤 <b>সোর্স অ্যাকাউন্ট (যার গ্রুপ নেওয়া হবে):</b> 🟢 <b>{h(src_name)}</b>{src_cnt_txt}\n\n"
+        "👇 <b>নিচে থেকে টার্গেট অ্যাকাউন্টে ১ ক্লিক করলেই অটোমেটিক সব পাবলিক ও ইনভাইট-লিঙ্ক গ্রুপে জয়েন শুরু হয়ে যাবে:</b>\n"
+        "<i>(যেসব প্রাইভেট গ্রুপে নিজের ইনভাইট লিংক নেই সেগুলো নিরাপদে স্কিপ করে রিপোর্টে দেখাবে।)</i>"
+    )
+    return text, btns
+
+async def run_account_group_clone_task(
+    prof_key: str, src_acc_id: int, tgt_acc_id: int, reply_chat_id: int, status_msg_id: int
+):
+    st = get_active_group_clone(prof_key)
+    st["running"] = True
+    st["should_stop"] = False
+    st["checked"] = 0
+    st["joined"] = 0
+    st["task"] = asyncio.current_task()
+    src_name = app_state.get("accounts", {}).get(str(src_acc_id), {}).get("name", str(src_acc_id))
+    tgt_name = app_state.get("accounts", {}).get(str(tgt_acc_id), {}).get("name", str(tgt_acc_id))
+
+    last_upd = 0.0
+    async def _prog(chk, tot, jn, alr):
+        nonlocal last_upd
+        st["checked"] = chk
+        st["joined"] = jn
+        if time.monotonic() - last_upd < 3.0:
+            return
+        last_upd = time.monotonic()
+        try:
+            await bot_client.edit_message(
+                reply_chat_id, status_msg_id,
+                f"🔄 <b>অ্যাকাউন্ট গ্রুপ ক্লোন জয়েন চলছে...</b>\n\n"
+                f"📤 সোর্স: <b>{h(src_name)}</b> ➡️ 🎯 টার্গেট: <b>{h(tgt_name)}</b>\n"
+                f"📊 চেক: <code>{chk}/{tot}</code> | ✅ নতুন জয়েন: <code>{jn}</code> | ⏭️ আগেই ছিল: <code>{alr}</code>",
+                buttons=[[Button.inline("🛑 থামান", f"xg_stop:{prof_key}".encode())]],
+            )
+        except Exception:
+            pass
+
+    try:
+        res = await clone_account_groups_to_target(
+            prof_key, src_acc_id, tgt_acc_id,
+            progress_cb=_prog,
+            should_stop_fn=lambda: bool(st.get("should_stop")),
+        )
+        if not res.get("ok"):
+            await bot_client.edit_message(
+                reply_chat_id, status_msg_id,
+                f"⚠️ <b>গ্রুপ ক্লোন শুরু করা যায়নি:</b> {h(res.get('error', 'unknown'))}",
+                buttons=[[Button.inline("🔄 আবার চেষ্টা", f"xg_menu:{prof_key}".encode()), Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
+            )
+            return
+
+        stop_line = f"\n⚠️ <b>নোট:</b> {h(res['stopped_reason'])}" if res.get("stopped_reason") else ""
+        joined_preview = ""
+        if res.get("joined_titles"):
+            joined_preview = "\n\n🆕 <b>সদ্য জয়েন করা গ্রুপ (নমুনা):</b>\n" + "\n".join(
+                f"• ✅ {h(t)}" for t in res["joined_titles"][:12]
+            )
+            if len(res["joined_titles"]) > 12:
+                joined_preview += f"\n<i>... এবং আরও {len(res['joined_titles']) - 12}টি</i>"
+
+        body = (
+            f"✅ <b>অ্যাকাউন্ট গ্রুপ ক্লোন রিপোর্ট সম্পন্ন!</b>\n\n"
+            f"📤 <b>সোর্স:</b> {h(src_name)} ➡️ 🎯 <b>টার্গেট:</b> {h(tgt_name)}\n"
+            f"🔎 মোট গ্রুপ স্ক্যান: <code>{res['checked']}/{res['total']}</code> টি\n"
+            f"✅ নতুন জয়েন হয়েছে: <code>{res['joined']}</code> টি\n"
+            f"⏭️ আগেই জয়েন ছিল: <code>{res['already']}</code> টি\n"
+            f"🔒 ইনভাইট লিংক নেই (প্রাইভেট স্কিপ): <code>{res['skipped_private']}</code> টি\n"
+            f"⏳ অ্যাপ্রুভাল বাকি: <code>{res['pending_approval']}</code> টি | ❌ ব্যর্থ: <code>{res['failed']}</code> টি"
+            f"{stop_line}{joined_preview}"
+        )
+        await bot_client.edit_message(
+            reply_chat_id, status_msg_id, body,
+            buttons=[
+                [Button.inline(f"🔄 {tgt_name[:12]} অ্যাকাউন্ট অ্যাক্টিভ করুন", f"sw_acc:{prof_key}:{tgt_acc_id}".encode())],
+                [Button.inline("🔄 গ্রুপ ক্লোন মেনু", f"xg_menu:{prof_key}".encode()), Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
+            ],
+        )
+    except asyncio.CancelledError:
+        await bot_client.edit_message(
+            reply_chat_id, status_msg_id,
+            "🛑 <b>অ্যাকাউন্ট গ্রুপ ক্লোন থামানো হয়েছে।</b>",
+            buttons=[[Button.inline("🔄 গ্রুপ ক্লোন মেনু", f"xg_menu:{prof_key}".encode()), Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
+        )
+    finally:
+        st["running"] = False
+        st["task"] = None
 
 def build_auto_joined_page_text_and_buttons(prof_key: str, page: int = 0) -> tuple[str, list]:
     prof = get_profile(prof_key)
@@ -6031,6 +6747,7 @@ async def render_account_manager(event, prof_key: str):
     else:
         buttons.append([Button.url("📲 ইনবক্সে নতুন অ্যাকাউন্ট কানেক্ট করুন", "https://t.me/autforwbdbot?start=login")])
 
+    buttons.append([Button.inline("🔄 এক অ্যাকাউন্ট থেকে অন্য অ্যাকাউন্টে সব গ্রুপ জয়েন", f"xg_menu:{prof_key}".encode())])
     buttons.append([Button.inline("⏳ রেট-লিমিট স্ট্যাটাস", f"rl:{prof_key}".encode())])
     buttons.append([Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())])
 
@@ -6294,6 +7011,37 @@ async def bot_dlmode_cmd_handler(event):
     prof_key, _ = await resolve_profile_key_from_chat(event)
     await event.reply(get_settings_text(prof_key), buttons=get_settings_buttons(prof_key))
 
+@bot_client.on(events.NewMessage(pattern=r"^/(filter|filters)(?:@autforwbdbot)?$"))
+async def bot_filter_cmd_handler(event):
+    if event.out or not await is_operator_authorized(event):
+        return
+    prof_key, _ = await resolve_profile_key_from_chat(event)
+    txt, btns = build_filter_menu_text_and_buttons(prof_key)
+    await event.reply(txt, buttons=btns)
+
+@bot_client.on(events.NewMessage(pattern=r"^/(cleanlt50|leavelt50|clean50)(?:@autforwbdbot)?$"))
+async def bot_cleanlt50_cmd_handler(event):
+    if event.out or not await is_operator_authorized(event):
+        return
+    prof_key, _ = await resolve_profile_key_from_chat(event)
+    acc_id = get_profile(prof_key).get("active_account_id")
+    if prof_key in active_bulk_tools:
+        await event.reply("⚠️ একটি টুল কাজ ইতিমধ্যেই চলছে, অনুগ্রহ করে একটু অপেক্ষা করুন।")
+        return
+    status_msg = await event.reply("🗑️ <b>৫০-টার কম ভিডিও থাকা গ্রুপগুলো খুঁজে ডিলিট করা হচ্ছে...</b>")
+    active_bulk_tools[prof_key] = asyncio.create_task(
+        run_low_video_cleanup_task(prof_key, acc_id, 50, event.chat_id, status_msg.id)
+    )
+
+@bot_client.on(events.NewMessage(pattern=r"^/(clonegroups|transfergroups|joincopy)(?:@autforwbdbot)?$"))
+async def bot_clonegroups_cmd_handler(event):
+    if event.out or not await is_operator_authorized(event):
+        return
+    prof_key, _ = await resolve_profile_key_from_chat(event)
+    sender_id = getattr(event, "sender_id", None) or event.chat_id
+    txt, btns = build_group_clone_menu_text_and_buttons(prof_key, sender_id=sender_id)
+    await event.reply(txt, buttons=btns)
+
 # ==================== BOT CALLBACK HANDLER ====================
 
 @bot_client.on(events.CallbackQuery)
@@ -6427,6 +7175,7 @@ async def bot_callback_handler(event):
     if cmd == "home":
         pending_link_hunts.pop(cb_uid, None)
         pending_user_exports.pop(cb_uid, None)
+        pending_filter_inputs.pop(cb_uid, None)
         await event.answer()
         await safe_edit_message(event, get_main_menu_text(prof_key), buttons=get_main_menu_buttons(prof_key, is_private=event.is_private))
         return
@@ -6694,6 +7443,192 @@ async def bot_callback_handler(event):
         )
         return
 
+    if cmd == "clean_lt":
+        if prof_key in active_bulk_tools:
+            await event.answer("⚠️ একটি কাজ ইতিমধ্যেই চলছে, একটু অপেক্ষা করুন!", alert=True)
+            return
+        min_v = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 50
+        acc_id = profile.get("active_account_id")
+        await event.answer(f"🗑️ <{min_v} ভিডিও গ্রুপ স্ক্যান শুরু হচ্ছে...", alert=False)
+        status_msg = await safe_edit_message(
+            event,
+            f"🗑️ <b>{min_v}-টার কম ভিডিও আছে এমন গ্রুপগুলো খুঁজে ডিলিট/লিভ করা হচ্ছে...</b>\n"
+            f"🛡️ <i>আপনার টার্গেট গ্রুপগুলো নিরাপদ থাকবে।</i>",
+        )
+        msg_id = status_msg.id if status_msg else event.message_id
+        active_bulk_tools[prof_key] = asyncio.create_task(
+            run_low_video_cleanup_task(prof_key, acc_id, min_v, event.chat_id, msg_id)
+        )
+        return
+
+    if cmd == "flt":
+        pending_filter_inputs.pop(cb_uid, None)
+        await event.answer()
+        txt, btns = build_filter_menu_text_and_buttons(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "f_can":
+        pending_filter_inputs.pop(cb_uid, None)
+        await event.answer("❌ কাস্টম ইনপুট বাতিল হয়েছে")
+        txt, btns = build_filter_menu_text_and_buttons(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "f_dur":
+        sec = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        profile["min_duration_sec"] = sec
+        save_state()
+        lbl = format_filter_duration_label(sec)
+        await event.answer(f"⏱️ মিনিমাম ডিউরেশন: {lbl}")
+        txt, btns = build_filter_menu_text_and_buttons(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "f_c_dur":
+        field = parts[2] if len(parts) > 2 else "min"
+        pending_filter_inputs[cb_uid] = {
+            "prof_key": prof_key,
+            "field": field,
+            "created_at": time.monotonic(),
+        }
+        await event.answer()
+        kind_bn = "মিনিমাম (সর্বনিম্ন)" if field == "min" else "ম্যাক্সিমাম (সর্বোচ্চ)"
+        await safe_edit_message(
+            event,
+            f"✍️ <b>নিজের মতো {kind_bn} ভিডিও সময় সেট করুন</b>\n\n"
+            f"এখন চ্যাটে সময় লিখে পাঠান। যেকোনো ফরম্যাটে লিখতে পারবেন:\n"
+            f"• <code>45</code> বা <code>45s</code> → ৪৫ সেকেন্ড\n"
+            f"• <code>1m</code> বা <code>2 মিনিট</code> → ১ বা ২ মিনিট\n"
+            f"• <code>1:30</code> → ১ মিনিট ৩০ সেকেন্ড\n"
+            f"• <code>0</code> → ফিল্টার বন্ধ (সব ভিডিও)",
+            buttons=[[Button.inline("❌ বাতিল করুন", f"f_can:{prof_key}".encode())]],
+        )
+        return
+
+    if cmd == "f_mdur":
+        choices = [0, 300, 900, 1800, 3600]
+        cur = int(profile.get("max_duration_sec", 0) or 0)
+        nxt = choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else 0
+        profile["max_duration_sec"] = nxt
+        save_state()
+        await event.answer(f"⏳ সর্বোচ্চ সময়: {format_filter_duration_label(nxt)}" if nxt else "⏳ সর্বোচ্চ সময়: সীমাহীন")
+        txt, btns = build_filter_menu_text_and_buttons(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "f_qual":
+        choices = [0, 480, 720, 1080]
+        cur = int(profile.get("min_video_quality", 0) or 0)
+        nxt = choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else 0
+        profile["min_video_quality"] = nxt
+        save_state()
+        await event.answer(f"📺 কোয়ালিটি ফিল্টার: {nxt}p+" if nxt else "📺 কোয়ালিটি ফিল্টার: সব কোয়ালিটি")
+        txt, btns = build_filter_menu_text_and_buttons(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "f_mns":
+        choices = [0, 1, 2, 5, 10]
+        cur = int(profile.get("min_video_mb", 0) or 0)
+        nxt = choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else 0
+        profile["min_video_mb"] = nxt
+        save_state()
+        await event.answer(f"📏 মিনিমাম সাইজ: {nxt} MB" if nxt else "📏 মিনিমাম সাইজ: বন্ধ")
+        txt, btns = build_filter_menu_text_and_buttons(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "f_mxs":
+        choices = [0, 50, 100, 200, 500]
+        cur = int(profile.get("max_video_mb", 0) or 0)
+        nxt = choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else 0
+        profile["max_video_mb"] = nxt
+        save_state()
+        await event.answer(f"📦 সর্বোচ্চ সাইজ: {nxt} MB" if nxt else "📦 সর্বোচ্চ সাইজ: সীমাহীন")
+        txt, btns = build_filter_menu_text_and_buttons(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "f_slnk":
+        new_v = not profile.get("skip_link_videos", False)
+        profile["skip_link_videos"] = new_v
+        save_state()
+        await event.answer("🔗 লিংক-ক্যাপশন স্কিপ চালু!" if new_v else "🔗 লিংক-ক্যাপশন স্কিপ বন্ধ!")
+        txt, btns = build_filter_menu_text_and_buttons(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "f_flt":
+        profile["media_filter"] = "all_media" if profile.get("media_filter", "video_only") == "video_only" else "video_only"
+        save_state()
+        await event.answer("🎥 মিডিয়া ফিল্টার পরিবর্তন হয়েছে!")
+        txt, btns = build_filter_menu_text_and_buttons(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "rst_flt":
+        profile["min_duration_sec"] = 0
+        profile["max_duration_sec"] = 0
+        profile["min_video_mb"] = 0
+        profile["max_video_mb"] = 0
+        profile["min_video_quality"] = 0
+        profile["skip_link_videos"] = False
+        profile["media_filter"] = "video_only"
+        save_state()
+        await event.answer("♻️ সব ভিডিও ফিল্টার রিসেট করা হয়েছে!")
+        txt, btns = build_filter_menu_text_and_buttons(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "xg_menu":
+        await event.answer()
+        txt, btns = build_group_clone_menu_text_and_buttons(prof_key, sender_id=cb_uid)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "xg_src":
+        sel_src = int(parts[2]) if len(parts) > 2 and parts[2].lstrip("-").isdigit() else None
+        await event.answer("📤 সোর্স অ্যাকাউন্ট নির্বাচিত হয়েছে!")
+        txt, btns = build_group_clone_menu_text_and_buttons(prof_key, sender_id=cb_uid, selected_src_acc_id=sel_src)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "xg_stop":
+        cst = get_active_group_clone(prof_key)
+        cst["should_stop"] = True
+        t = cst.get("task")
+        if t and not t.done():
+            t.cancel()
+        await event.answer("🛑 গ্রুপ ক্লোন বন্ধ করা হচ্ছে...", alert=False)
+        return
+
+    if cmd == "xg_go":
+        cst = get_active_group_clone(prof_key)
+        if cst.get("running"):
+            await event.answer("⚠️ ইতিমধ্যেই গ্রুপ ক্লোন চলছে!", alert=True)
+            return
+        src_uid = int(parts[2])
+        tgt_uid = int(parts[3])
+        if src_uid not in user_clients or tgt_uid not in user_clients:
+            await event.answer("⚠️ সোর্স ও টার্গেট দুটি অ্যাকাউন্টই কানেক্ট থাকতে হবে!", alert=True)
+            return
+        await event.answer("🚀 অটো গ্রুপ জয়েন শুরু হচ্ছে...")
+        src_n = app_state.get("accounts", {}).get(str(src_uid), {}).get("name", str(src_uid))
+        tgt_n = app_state.get("accounts", {}).get(str(tgt_uid), {}).get("name", str(tgt_uid))
+        status_msg = await safe_edit_message(
+            event,
+            f"🔄 <b>গ্রুপ ক্লোন অটো-জয়েন শুরু হচ্ছে...</b>\n\n"
+            f"📤 <b>সোর্স:</b> {h(src_n)} ➡️ 🎯 <b>টার্গেট:</b> {h(tgt_n)}\n"
+            f"⏳ সব গ্রুপ ও চ্যানেল স্ক্যান করা হচ্ছে...",
+            buttons=[[Button.inline("🛑 থামান", f"xg_stop:{prof_key}".encode())]],
+        )
+        msg_id = status_msg.id if status_msg else event.message_id
+        cst["task"] = asyncio.create_task(
+            run_account_group_clone_task(prof_key, src_uid, tgt_uid, event.chat_id, msg_id)
+        )
+        return
+
     if cmd == "clr_dup":
         old_n = len(profile.get("seen_fingerprints", []))
         profile["seen_fingerprints"] = []
@@ -6795,6 +7730,7 @@ async def bot_callback_handler(event):
             return
         pending_link_hunts.pop(cb_uid, None)
         pending_user_exports.pop(cb_uid, None)
+        pending_filter_inputs.pop(cb_uid, None)
         await event.answer()
         await start_inbot_login_prompt(event.respond, event.sender_id, prof_key)
         return
@@ -7097,8 +8033,41 @@ async def bot_message_handler(event):
                 await event.reply(f"❌ পাসওয়ার্ড ভুল হয়েছে: <code>{h(e)}</code>\nআবার সঠিক পাসওয়ার্ড দিন:")
             return
 
-    # 1b. Handle active Member Username/Phone Export prompt ("👤 ইউজার নাম আনুন")
+    # 1a. Handle active custom filter duration prompt
     hunt_sender_key = getattr(event, "sender_id", None) or event.chat_id
+    if hunt_sender_key in pending_filter_inputs and raw_text:
+        fi = pending_filter_inputs[hunt_sender_key]
+        f_pk = fi["prof_key"]
+        if raw_text == "❌ বাতিল করুন":
+            pending_filter_inputs.pop(hunt_sender_key, None)
+            txt, btns = build_filter_menu_text_and_buttons(f_pk)
+            await event.reply("❌ কাস্টম সময় ইনপুট বাতিল হয়েছে।\n\n" + txt, buttons=btns)
+            return
+        secs = parse_duration_input(raw_text)
+        if secs is None:
+            await event.reply(
+                "⚠️ সঠিক সময় লিখুন (যেমন: <code>45</code>, <code>1m</code>, <code>1:30</code>, অথবা <code>0</code>):",
+                buttons=[[Button.inline("❌ বাতিল করুন", f"f_can:{f_pk}".encode())]],
+            )
+            return
+        pending_filter_inputs.pop(hunt_sender_key, None)
+        f_prof = get_profile(f_pk)
+        if fi.get("field") == "max":
+            f_prof["max_duration_sec"] = secs
+            kind_lbl = "ম্যাক্সিমাম (সর্বোচ্চ)"
+        else:
+            f_prof["min_duration_sec"] = secs
+            kind_lbl = "মিনিমাম (সর্বনিম্ন)"
+        save_state()
+        lbl_str = format_filter_duration_label(secs)
+        txt, btns = build_filter_menu_text_and_buttons(f_pk)
+        await event.reply(
+            f"✅ <b>{kind_lbl} ভিডিও সময় সেট হয়েছে:</b> <code>{h(lbl_str)}</code>\n\n{txt}",
+            buttons=btns,
+        )
+        return
+
+    # 1b. Handle active Member Username/Phone Export prompt ("👤 ইউজার নাম আনুন")
     if hunt_sender_key in pending_user_exports:
         msg_links = extract_telegram_links_from_message(event.message)
         has_link_or_text = bool(raw_text or msg_links)
@@ -7331,6 +8300,10 @@ async def pending_login_reaper():
             ust = pending_user_exports.get(uid)
             if ust and (now - ust.get("created_at", now) > 600):
                 pending_user_exports.pop(uid, None)
+        for uid in list(pending_filter_inputs.keys()):
+            fst = pending_filter_inputs.get(uid)
+            if fst and (now - fst.get("created_at", now) > 600):
+                pending_filter_inputs.pop(uid, None)
 
 async def handle_health(reader, writer):
     try:
