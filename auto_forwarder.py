@@ -329,12 +329,13 @@ if not SESSION_STRING:
     load_dotenv(BASE_DIR / ".env")
     SESSION_STRING = os.getenv("SESSION_STRING", "").strip()
 
-BOT_SESSION_STRING = os.getenv(
-    "BOT_SESSION_STRING",
-    "1BVtsOHEBu4SgSeGUhFYOYVSIjlZB2m_DrLe39cVmVULZcfRMcyoNjWq6BnomwbtrDY8crG4_kFj9nmE3zgOMlESW5zJoop1d6SppNKYR4Odjnf6xVGGM1086cPuVNeSvYPW0yT6h2tpBkv0uNsYJtwlp1qC8ob-0mKruMwX6y2vY_LPHSop8wXzuvP58VYpbnYjZqcyi2AKzuwrEIb926-ravhUQ_BsB34cLjWoz7xt4wkaRLlhmb2YsaMTVSsxpqZQ2QnsJ4jfCAxelHXXx7Wme3d_dZnNAsXGAlEplRHYII2VCRenyVU1XydwTI7S0CxWuIPVPU6hKGZLdDr8UgNYg8dEP9to="
-).strip()
+BOT_SESSION_STRING = os.getenv("BOT_SESSION_STRING", "").strip()
 
-bot_client = TelegramClient(StringSession(BOT_SESSION_STRING), API_ID, API_HASH)
+bot_client = TelegramClient(
+    StringSession(BOT_SESSION_STRING) if BOT_SESSION_STRING else StringSession(),
+    API_ID,
+    API_HASH,
+)
 bot_client.parse_mode = "html"
 
 # Active connected Userbot clients: account_uid (int) -> TelegramClient
@@ -3016,6 +3017,23 @@ def attach_userbot_listeners(client: TelegramClient, account_uid: int):
                 if q_n:
                     logger.info(f"🔗 [Acc:{account_uid}] Queued {q_n} link(s) from [{source_title}] for >50 video auto-join")
 
+async def _recover_bot_session(client: TelegramClient, reason: str, delay_s: int = 0) -> bool:
+    """Regenerates a fresh Telethon bot session cleanly so the bot never exits on AuthKeyDuplicatedError."""
+    logger.warning(f"🔄 {reason}; regenerating fresh bot session...")
+    if delay_s > 0:
+        await asyncio.sleep(delay_s)
+    try:
+        await client.disconnect()
+    except Exception:
+        pass
+    client.session = StringSession()
+    try:
+        await client.start(bot_token=BOT_TOKEN)
+        return True
+    except Exception as re_e:
+        logger.error(f"Bot session regeneration error: {re_e}")
+        return False
+
 async def run_client_forever(client: TelegramClient, label: str):
     """Keeps Telethon client running 24/7 with automatic reconnect backoff"""
     backoff = 5
@@ -3028,24 +3046,34 @@ async def run_client_forever(client: TelegramClient, label: str):
         except asyncio.CancelledError:
             break
         except (tl_errors.AuthKeyDuplicatedError, tl_errors.AuthKeyUnregisteredError) as fatal_auth:
-            logger.error(f"❌ {label} session invalidated ({type(fatal_auth).__name__}). Reconnect via /login QR.")
-            for k, v in list(user_clients.items()):
-                if v is client:
-                    classify_and_record_account_error(k, fatal_auth, detail=label)
-                    user_clients.pop(k, None)
-            break
-        except Exception as e:
-            if "authkeyduplicated" in str(e).lower():
-                logger.error(f"❌ {label} session duplicated/invalidated. Reconnect via /login QR.")
+            if client is bot_client:
+                if await _recover_bot_session(client, f"Bot session invalidated ({type(fatal_auth).__name__})"):
+                    backoff = 5
+                    continue
+            else:
+                logger.error(f"❌ {label} session invalidated ({type(fatal_auth).__name__}). Reconnect via /login QR.")
                 for k, v in list(user_clients.items()):
                     if v is client:
-                        record_account_health_issue(
-                            k, "session_invalid", "সেশন বিচ্ছিন্ন / ডুপ্লিকেট",
-                            "একই সেশন অন্য জায়গায় ব্যবহার হওয়ায় সংযোগ বিচ্ছিন্ন হয়েছে — আবার QR দিয়ে কানেক্ট করুন।",
-                            severity="critical", detail=label,
-                        )
+                        classify_and_record_account_error(k, fatal_auth, detail=label)
                         user_clients.pop(k, None)
                 break
+        except Exception as e:
+            if "authkeyduplicated" in str(e).lower():
+                if client is bot_client:
+                    if await _recover_bot_session(client, "Bot session duplicated"):
+                        backoff = 5
+                        continue
+                else:
+                    logger.error(f"❌ {label} session duplicated/invalidated. Reconnect via /login QR.")
+                    for k, v in list(user_clients.items()):
+                        if v is client:
+                            record_account_health_issue(
+                                k, "session_invalid", "সেশন বিচ্ছিন্ন / ডুপ্লিকেট",
+                                "একই সেশন অন্য জায়গায় ব্যবহার হওয়ায় সংযোগ বিচ্ছিন্ন হয়েছে — আবার QR দিয়ে কানেক্ট করুন।",
+                                severity="critical", detail=label,
+                            )
+                            user_clients.pop(k, None)
+                    break
             logger.error(f"⚠️ {label} connection error ({e}). Reconnecting in {backoff}s...")
         await asyncio.sleep(backoff)
         backoff = min(backoff * 2, 60)
@@ -8307,12 +8335,16 @@ async def pending_login_reaper():
 
 async def handle_health(reader, writer):
     try:
-        req = await reader.read(1024)
+        try:
+            req = await asyncio.wait_for(reader.read(1024), timeout=2.0)
+        except asyncio.TimeoutError:
+            req = b"GET / HTTP/1.1\r\n"
         is_head = req.startswith(b"HEAD ")
         body = b'{"status": "ok", "app": "Telegram Multi-Account Forwarder"}'
         headers = (
             b"HTTP/1.1 200 OK\r\n"
             b"Content-Type: application/json\r\n"
+            b"Cache-Control: no-store\r\n"
             b"Content-Length: " + str(len(body)).encode() + b"\r\n"
             b"Connection: close\r\n\r\n"
         )
@@ -8365,8 +8397,11 @@ async def main():
             except Exception as e:
                 logger.warning(f"Saved account {uid_str} failed to connect: {e}")
 
-    # 3. Start Bot Client
-    await bot_client.start(bot_token=BOT_TOKEN)
+    # 3. Start Bot Client (with auto-recovery if env BOT_SESSION_STRING is stale/duplicated)
+    try:
+        await bot_client.start(bot_token=BOT_TOKEN)
+    except (tl_errors.AuthKeyDuplicatedError, tl_errors.AuthKeyUnregisteredError) as e:
+        await _recover_bot_session(bot_client, f"Saved bot session invalid ({type(e).__name__})")
     me_bot = await bot_client.get_me()
     logger.info(f"✅ Bot Client Online: @{me_bot.username} (ID: {me_bot.id})")
     logger.info(f"👥 Connected Accounts: {len(user_clients)} | 🤖 Bot Known Chats: {len(app_state.get('bot_known_chats', {}))}")
