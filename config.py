@@ -19,10 +19,11 @@ LOG_FORMAT = "%(asctime)s - [%(levelname)s] - %(name)s: %(message)s"
 logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
 logger = logging.getLogger("VideoForwarderBot")
 
-# Core Credentials
+# Core Credentials (set BOT_TOKEN via environment / .env; never commit live bot tokens)
 API_ID_RAW = os.getenv("API_ID", "31255603")
 API_HASH = os.getenv("API_HASH", "04d7913f5e93bfec24dd4128b183ba25").strip()
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8585395437:AAEReXHg5QmZnrWBYmE2lB0TWRkIxU7UToY").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+BOT_USERNAME = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
 
 try:
     API_ID = int(API_ID_RAW.strip()) if API_ID_RAW.strip() else None

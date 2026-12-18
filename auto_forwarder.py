@@ -64,9 +64,11 @@ from config import (
     API_ID,
     API_HASH,
     BOT_TOKEN,
+    BOT_USERNAME,
     OWNER_ID,
     BASE_DIR,
     LOG_FORMAT,
+    validate_config,
 )
 from utils import format_size, is_video_message, is_sticker_message, clean_chat_input, parse_telegram_link
 
@@ -330,6 +332,51 @@ if not SESSION_STRING:
     SESSION_STRING = os.getenv("SESSION_STRING", "").strip()
 
 BOT_SESSION_STRING = os.getenv("BOT_SESSION_STRING", "").strip()
+runtime_bot_username = (BOT_USERNAME or "autforwbdbot").strip().lstrip("@")
+
+def get_bot_username() -> str:
+    return (runtime_bot_username or BOT_USERNAME or "autforwbdbot").strip().lstrip("@")
+
+def get_bot_login_url() -> str:
+    return f"https://t.me/{get_bot_username()}?start=login"
+
+_recent_callback_query_ids: dict[int, float] = {}
+_recent_action_hits: dict[tuple, float] = {}
+_recent_cmd_msg_ids: dict[tuple, float] = {}
+_DEBOUNCE_HEAVY_ACTIONS = {
+    "login", "qr_login", "scan_src", "scan_tgt", "src_all", "src_clr",
+    "clean_ban", "clean_lt", "leave_zero", "mute_all", "xg_go", "sync",
+    "hunt", "rl_chk", "chk_restr", "drop_restr",
+}
+
+def _is_duplicate_callback(event, raw_data: str) -> bool:
+    """Blocks duplicate MTProto delivery of identical query_id and accidental <1.5s heavy button double-taps."""
+    now = time.monotonic()
+    q_obj = getattr(event, "query", None)
+    qid = getattr(q_obj, "query_id", None) if q_obj is not None else None
+    if qid is not None:
+        if len(_recent_callback_query_ids) > 500:
+            cutoff = now - 30.0
+            for k in [k for k, ts in _recent_callback_query_ids.items() if ts < cutoff]:
+                _recent_callback_query_ids.pop(k, None)
+        if qid in _recent_callback_query_ids and (now - _recent_callback_query_ids[qid] < 30.0):
+            return True
+        _recent_callback_query_ids[qid] = now
+
+    cmd = raw_data.split(":", 1)[0]
+    if cmd in _DEBOUNCE_HEAVY_ACTIONS:
+        uid = getattr(event, "sender_id", None) or getattr(event, "chat_id", 0)
+        mid = getattr(event, "message_id", 0)
+        akey = (uid, mid, raw_data)
+        if len(_recent_action_hits) > 300:
+            cutoff = now - 10.0
+            for k in [k for k, ts in _recent_action_hits.items() if ts < cutoff]:
+                _recent_action_hits.pop(k, None)
+        prev_ts = _recent_action_hits.get(akey, 0.0)
+        if now - prev_ts < 1.5:
+            return True
+        _recent_action_hits[akey] = now
+    return False
 
 bot_client = TelegramClient(
     StringSession(BOT_SESSION_STRING) if BOT_SESSION_STRING else StringSession(),
@@ -1938,6 +1985,7 @@ async def scan_account_dialogs(account_id: int | None, force_refresh: bool = Fal
                     seen_canon = set()
 
                     banned_or_left_ids: list[tuple[int, str]] = []
+                    had_scan_error = False
                     for is_arch in (False, True):
                         try:
                             async for d in client.iter_dialogs(limit=None, archived=is_arch):
@@ -1966,12 +2014,16 @@ async def scan_account_dialogs(account_id: int | None, force_refresh: bool = Fal
                                     entity_caches[(ck, pid)] = ent
                                     entity_caches[(ck, canon)] = ent
                         except Exception as e:
+                            had_scan_error = True
                             logger.warning(f"Dialog scan warning (archived={is_arch}) for {account_id}: {e}")
 
-                    cache["list"] = scanned_items
-                    cache["last_fetched"] = time.monotonic()
-                    cache["last_scan"] = now_bst_str()
-                    logger.info(f"⚡ Cached {len(scanned_items)} dialogs for account {account_id}.")
+                    if scanned_items or not cache["list"] or not had_scan_error:
+                        cache["list"] = scanned_items
+                        cache["last_fetched"] = time.monotonic()
+                        cache["last_scan"] = now_bst_str()
+                        logger.info(f"⚡ Cached {len(scanned_items)} dialogs for account {account_id}.")
+                    else:
+                        logger.warning(f"⚠️ Transient dialog scan error on {account_id}; keeping {len(cache['list'])} previously cached dialogs.")
                     for bad_pid, bad_reason in banned_or_left_ids:
                         if to_canonical_id(bad_pid) not in seen_canon:
                             await purge_banned_chat_from_state(
@@ -5359,7 +5411,7 @@ def get_main_menu_buttons(prof_key: str, is_private: bool = True):
         if is_private:
             rows.append([Button.inline("📲 এই অ্যাকাউন্ট কানেক্ট করুন (সব গ্রুপ আনুন)", f"login:{prof_key}".encode())])
         else:
-            rows.append([Button.url("📲 ইনবক্সে অ্যাকাউন্ট কানেক্ট করুন", "https://t.me/autforwbdbot?start=login")])
+            rows.append([Button.url("📲 ইনবক্সে অ্যাকাউন্ট কানেক্ট করুন", get_bot_login_url())])
 
     flt_short = get_filter_summary_badge(profile, short=True)
     flt_btn_lbl = f"🎛️ ফিল্টার ({flt_short})" if flt_short else "🎛️ ফিল্টার ও <৫০ গ্রুপ ক্লিন"
@@ -6391,7 +6443,7 @@ def build_sources_page_text_and_buttons(
         if is_private:
             buttons.append([Button.inline("📲 অ্যাকাউন্ট কানেক্ট করুন (সব গ্রুপ পান)", f"login:{prof_key}".encode())])
         else:
-            buttons.append([Button.url("📲 ইনবক্সে অ্যাকাউন্ট কানেক্ট করুন", "https://t.me/autforwbdbot?start=login")])
+            buttons.append([Button.url("📲 ইনবক্সে অ্যাকাউন্ট কানেক্ট করুন", get_bot_login_url())])
 
     buttons.append([Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())])
 
@@ -6554,6 +6606,8 @@ def build_numpad_buttons(code_digits: str, prof_key: str = ""):
 async def run_qr_login_flow(uid: int, chat_id: int, prof_key: str):
     """Generates a Telegram QR login image so users connect in 3s without needing SMS/OTP codes"""
     old = pending_logins.get(uid)
+    if old and old.get("step") == "WAIT_QR" and (time.monotonic() - old.get("created_at", 0) < 2.5):
+        return
     if old and old.get("client"):
         try:
             await old["client"].disconnect()
@@ -6671,6 +6725,8 @@ async def run_qr_login_flow(uid: int, chat_id: int, prof_key: str):
 
 async def start_inbot_login_prompt(reply_fn, sender_id: int, prof_key: str):
     old = pending_logins.get(sender_id)
+    if old and old.get("step") == "WAIT_PHONE" and (time.monotonic() - old.get("created_at", 0) < 2.5):
+        return
     if old and old.get("client"):
         try:
             await old["client"].disconnect()
@@ -6773,7 +6829,7 @@ async def render_account_manager(event, prof_key: str):
     if getattr(event, "is_private", True):
         buttons.append([Button.inline("➕ নতুন অ্যাকাউন্ট কানেক্ট করুন", f"login:{prof_key}".encode())])
     else:
-        buttons.append([Button.url("📲 ইনবক্সে নতুন অ্যাকাউন্ট কানেক্ট করুন", "https://t.me/autforwbdbot?start=login")])
+        buttons.append([Button.url("📲 ইনবক্সে নতুন অ্যাকাউন্ট কানেক্ট করুন", get_bot_login_url())])
 
     buttons.append([Button.inline("🔄 এক অ্যাকাউন্ট থেকে অন্য অ্যাকাউন্টে সব গ্রুপ জয়েন", f"xg_menu:{prof_key}".encode())])
     buttons.append([Button.inline("⏳ রেট-লিমিট স্ট্যাটাস", f"rl:{prof_key}".encode())])
@@ -6789,7 +6845,28 @@ async def render_account_manager(event, prof_key: str):
 
 # ==================== BOT COMMAND & CHANNEL HANDLERS ====================
 
+def _is_command_target_and_fresh(event) -> bool:
+    """Rejects commands addressed to another @bot and prevents duplicate MTProto message delivery."""
+    raw = (getattr(event, "raw_text", None) or "").strip()
+    m = re.match(r"^/[A-Za-z0-9_]+@([A-Za-z0-9_]+)", raw)
+    if m and m.group(1).lower() != get_bot_username().lower():
+        return False
+    mid = getattr(event, "id", None) or getattr(getattr(event, "message", None), "id", None)
+    if mid is not None:
+        now = time.monotonic()
+        ckey = (getattr(event, "chat_id", 0), mid)
+        if len(_recent_cmd_msg_ids) > 500:
+            cutoff = now - 30.0
+            for k in [k for k, ts in _recent_cmd_msg_ids.items() if ts < cutoff]:
+                _recent_cmd_msg_ids.pop(k, None)
+        if ckey in _recent_cmd_msg_ids and (now - _recent_cmd_msg_ids[ckey] < 30.0):
+            return False
+        _recent_cmd_msg_ids[ckey] = now
+    return True
+
 async def is_operator_authorized(event) -> bool:
+    if not hasattr(event, "data") and not _is_command_target_and_fresh(event):
+        return False
     if event.is_private:
         return True
     uid = getattr(event, "sender_id", None)
@@ -6816,7 +6893,7 @@ async def bot_chat_action_handler(event):
     except Exception:
         pass
 
-@bot_client.on(events.NewMessage(pattern=r"^/(start|menu)(?:@autforwbdbot)?(?:\s+(.+))?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/(start|menu)(?:@[A-Za-z0-9_]+)?(?:\s+(.+))?$"))
 async def bot_start_handler(event):
     if event.out:
         return
@@ -6860,7 +6937,7 @@ async def bot_start_handler(event):
             pass
     await event.reply(get_main_menu_text(prof_key), buttons=get_main_menu_buttons(prof_key, is_private=True))
 
-@bot_client.on(events.NewMessage(pattern=r"^/scan(?:@autforwbdbot)?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/scan(?:@[A-Za-z0-9_]+)?$"))
 async def bot_scan_cmd_handler(event):
     if event.out or not await is_operator_authorized(event):
         return
@@ -6880,7 +6957,7 @@ async def bot_scan_cmd_handler(event):
         ],
     )
 
-@bot_client.on(events.NewMessage(pattern=r"^/(setgroup|settarget|setsource)(?:@autforwbdbot)?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/(setgroup|settarget|setsource)(?:@[A-Za-z0-9_]+)?$"))
 async def bot_quick_set_handler(event):
     if event.out or event.is_private or not await is_operator_authorized(event):
         return
@@ -6906,20 +6983,20 @@ async def bot_quick_set_handler(event):
             save_state()
         await event.reply(f"🎯 <b>{h(title)}</b> টার্গেট হিসেবে সেট হয়েছে!", buttons=[[Button.inline("🎛️ ড্যাশবোর্ড", f"home:{prof_key}".encode())]])
 
-@bot_client.on(events.NewMessage(pattern=r"^/login(?:@autforwbdbot)?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/login(?:@[A-Za-z0-9_]+)?$"))
 async def bot_login_cmd_handler(event):
-    if event.out:
+    if event.out or not _is_command_target_and_fresh(event):
         return
     if not event.is_private:
         await event.reply(
             "🔐 নিরাপত্তার স্বার্থে অ্যাকাউন্ট লগইন কেবল বটের ইনবক্সে করতে হয়।",
-            buttons=[[Button.url("📲 ইনবক্সে কানেক্ট করুন", "https://t.me/autforwbdbot?start=login")]],
+            buttons=[[Button.url("📲 ইনবক্সে কানেক্ট করুন", get_bot_login_url())]],
         )
         return
     prof_key, _ = await resolve_profile_key_from_chat(event)
     await start_inbot_login_prompt(event.reply, event.sender_id, prof_key)
 
-@bot_client.on(events.NewMessage(pattern=r"^/id(?:@autforwbdbot)?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/id(?:@[A-Za-z0-9_]+)?$"))
 async def bot_id_cmd_handler(event):
     if event.out or not await is_operator_authorized(event):
         return
@@ -6933,7 +7010,7 @@ async def bot_id_cmd_handler(event):
         f"• Sender ID: <code>{event.sender_id}</code>"
     )
 
-@bot_client.on(events.NewMessage(pattern=r"^/stop(?:@autforwbdbot)?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/stop(?:@[A-Za-z0-9_]+)?$"))
 async def bot_stop_cmd_handler(event):
     if event.out or not await is_operator_authorized(event):
         return
@@ -6947,7 +7024,7 @@ async def bot_stop_cmd_handler(event):
             buttons=[[Button.inline("🎛️ মূল ড্যাশবোর্ড", f"home:{matched_key}".encode())]],
         )
 
-@bot_client.on(events.NewMessage(pattern=r"^/(findlinks|linkhunt|hunt)(?:@autforwbdbot)?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/(findlinks|linkhunt|hunt)(?:@[A-Za-z0-9_]+)?$"))
 async def bot_findlinks_cmd_handler(event):
     if event.out or not await is_operator_authorized(event):
         return
@@ -6955,7 +7032,7 @@ async def bot_findlinks_cmd_handler(event):
     sender_id = getattr(event, "sender_id", None) or event.chat_id
     await prompt_link_hunt(event.reply, sender_id, prof_key)
 
-@bot_client.on(events.NewMessage(pattern=r"^/(limit|ratelimit|flood|health)(?:@autforwbdbot)?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/(limit|ratelimit|flood|health)(?:@[A-Za-z0-9_]+)?$"))
 async def bot_ratelimit_cmd_handler(event):
     if event.out or not await is_operator_authorized(event):
         return
@@ -6965,7 +7042,7 @@ async def bot_ratelimit_cmd_handler(event):
     txt, btns = build_rate_limit_text_and_buttons(prof_key, health_info=health_info)
     await event.reply(txt, buttons=btns)
 
-@bot_client.on(events.NewMessage(pattern=r"^/(joined|newgroups|autojoined)(?:@autforwbdbot)?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/(joined|newgroups|autojoined)(?:@[A-Za-z0-9_]+)?$"))
 async def bot_joined_cmd_handler(event):
     if event.out or not await is_operator_authorized(event):
         return
@@ -6973,7 +7050,7 @@ async def bot_joined_cmd_handler(event):
     txt, btns = build_auto_joined_page_text_and_buttons(prof_key, page=0)
     await event.reply(txt, buttons=btns)
 
-@bot_client.on(events.NewMessage(pattern=r"^/(users|usernames|members)(?:@autforwbdbot)?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/(users|usernames|members)(?:@[A-Za-z0-9_]+)?$"))
 async def bot_users_cmd_handler(event):
     if event.out or not await is_operator_authorized(event):
         return
@@ -6981,7 +7058,7 @@ async def bot_users_cmd_handler(event):
     sender_id = getattr(event, "sender_id", None) or event.chat_id
     await prompt_user_export_source(event.reply, sender_id, prof_key, page=0)
 
-@bot_client.on(events.NewMessage(pattern=r"^/(muteall|unmuteall)(?:@autforwbdbot)?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/(muteall|unmuteall)(?:@[A-Za-z0-9_]+)?$"))
 async def bot_muteall_cmd_handler(event):
     if event.out or not await is_operator_authorized(event):
         return
@@ -6997,7 +7074,7 @@ async def bot_muteall_cmd_handler(event):
         run_bulk_mute_all_task(prof_key, acc_id, mute, event.chat_id, status_msg.id)
     )
 
-@bot_client.on(events.NewMessage(pattern=r"^/(cleanbanned|banned)(?:@autforwbdbot)?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/(cleanbanned|banned)(?:@[A-Za-z0-9_]+)?$"))
 async def bot_cleanbanned_cmd_handler(event):
     if event.out or not await is_operator_authorized(event):
         return
@@ -7010,7 +7087,7 @@ async def bot_cleanbanned_cmd_handler(event):
         run_banned_cleanup_task(prof_key, event.chat_id, status_msg.id)
     )
 
-@bot_client.on(events.NewMessage(pattern=r"^/(leaveempty|leavezero)(?:@autforwbdbot)?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/(leaveempty|leavezero)(?:@[A-Za-z0-9_]+)?$"))
 async def bot_leavezero_cmd_handler(event):
     if event.out or not await is_operator_authorized(event):
         return
@@ -7024,7 +7101,7 @@ async def bot_leavezero_cmd_handler(event):
         run_zero_video_cleanup_task(prof_key, acc_id, event.chat_id, status_msg.id)
     )
 
-@bot_client.on(events.NewMessage(pattern=r"^/(stats|tools)(?:@autforwbdbot)?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/(stats|tools)(?:@[A-Za-z0-9_]+)?$"))
 async def bot_stats_cmd_handler(event):
     if event.out or not await is_operator_authorized(event):
         return
@@ -7032,14 +7109,14 @@ async def bot_stats_cmd_handler(event):
     txt, btns = build_tools_and_stats_text_and_buttons(prof_key)
     await event.reply(txt, buttons=btns)
 
-@bot_client.on(events.NewMessage(pattern=r"^/dlmode(?:@autforwbdbot)?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/dlmode(?:@[A-Za-z0-9_]+)?$"))
 async def bot_dlmode_cmd_handler(event):
     if event.out or not await is_operator_authorized(event):
         return
     prof_key, _ = await resolve_profile_key_from_chat(event)
     await event.reply(get_settings_text(prof_key), buttons=get_settings_buttons(prof_key))
 
-@bot_client.on(events.NewMessage(pattern=r"^/(filter|filters)(?:@autforwbdbot)?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/(filter|filters)(?:@[A-Za-z0-9_]+)?$"))
 async def bot_filter_cmd_handler(event):
     if event.out or not await is_operator_authorized(event):
         return
@@ -7047,7 +7124,7 @@ async def bot_filter_cmd_handler(event):
     txt, btns = build_filter_menu_text_and_buttons(prof_key)
     await event.reply(txt, buttons=btns)
 
-@bot_client.on(events.NewMessage(pattern=r"^/(cleanlt50|leavelt50|clean50)(?:@autforwbdbot)?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/(cleanlt50|leavelt50|clean50)(?:@[A-Za-z0-9_]+)?$"))
 async def bot_cleanlt50_cmd_handler(event):
     if event.out or not await is_operator_authorized(event):
         return
@@ -7061,7 +7138,7 @@ async def bot_cleanlt50_cmd_handler(event):
         run_low_video_cleanup_task(prof_key, acc_id, 50, event.chat_id, status_msg.id)
     )
 
-@bot_client.on(events.NewMessage(pattern=r"^/(clonegroups|transfergroups|joincopy)(?:@autforwbdbot)?$"))
+@bot_client.on(events.NewMessage(pattern=r"^/(clonegroups|transfergroups|joincopy)(?:@[A-Za-z0-9_]+)?$"))
 async def bot_clonegroups_cmd_handler(event):
     if event.out or not await is_operator_authorized(event):
         return
@@ -7074,11 +7151,16 @@ async def bot_clonegroups_cmd_handler(event):
 
 @bot_client.on(events.CallbackQuery)
 async def bot_callback_handler(event):
+    raw_data = event.data.decode("utf-8", errors="ignore")
+    if _is_duplicate_callback(event, raw_data):
+        try:
+            await event.answer()
+        except Exception:
+            pass
+        return
     if not await is_operator_authorized(event):
         await event.answer("⚠️ শুধুমাত্র অ্যাডমিন বা অনুমোদিত ব্যবহারকারী এটি নিয়ন্ত্রণ করতে পারবেন!", alert=True)
         return
-
-    raw_data = event.data.decode("utf-8", errors="ignore")
 
     # 1. Handle Inline Login Numpad & Cancel across any step
     if raw_data.startswith("num:"):
@@ -8398,11 +8480,17 @@ async def main():
                 logger.warning(f"Saved account {uid_str} failed to connect: {e}")
 
     # 3. Start Bot Client (with auto-recovery if env BOT_SESSION_STRING is stale/duplicated)
+    cfg_ok, cfg_err = validate_config()
+    if not cfg_ok:
+        raise RuntimeError(f"Configuration error: {cfg_err} (set BOT_TOKEN in Render Environment Variables)")
     try:
         await bot_client.start(bot_token=BOT_TOKEN)
     except (tl_errors.AuthKeyDuplicatedError, tl_errors.AuthKeyUnregisteredError) as e:
         await _recover_bot_session(bot_client, f"Saved bot session invalid ({type(e).__name__})")
     me_bot = await bot_client.get_me()
+    global runtime_bot_username
+    if getattr(me_bot, "username", None):
+        runtime_bot_username = me_bot.username.strip().lstrip("@")
     logger.info(f"✅ Bot Client Online: @{me_bot.username} (ID: {me_bot.id})")
     logger.info(f"👥 Connected Accounts: {len(user_clients)} | 🤖 Bot Known Chats: {len(app_state.get('bot_known_chats', {}))}")
     logger.info("=" * 60)
