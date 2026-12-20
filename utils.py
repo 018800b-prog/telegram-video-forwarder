@@ -89,23 +89,30 @@ def is_sticker_message(message) -> bool:
         return False
     if getattr(message, "sticker", None):
         return True
-    doc = getattr(message, "document", None)
+    doc = getattr(message, "document", None) or getattr(getattr(message, "media", None), "document", None)
     if not doc:
         return False
     mime = (getattr(doc, "mime_type", "") or "").lower()
     if mime in ("application/x-tgsticker", "image/webp"):
         return True
     file_size = getattr(doc, "size", 0) or 0
-    for attr in getattr(doc, "attributes", []):
+    has_video_attr = False
+    vid_dur = 0.0
+    vid_max_dim = 0
+    for attr in getattr(doc, "attributes", []) or []:
         tname = type(attr).__name__
         if tname in ("DocumentAttributeSticker", "DocumentAttributeCustomEmoji"):
             return True
+        if tname == "DocumentAttributeVideo":
+            has_video_attr = True
+            vid_dur = float(getattr(attr, "duration", 0) or 0)
+            vid_max_dim = max(int(getattr(attr, "w", 0) or 0), int(getattr(attr, "h", 0) or 0))
         fname = (getattr(attr, "file_name", "") or "").lower()
         if fname == "sticker.webm" or fname.endswith((".tgs", ".webp")):
             return True
-        if fname.endswith(".webm") and ("sticker" in fname or file_size < 2_000_000):
+        if fname.endswith(".webm") and ("sticker" in fname or (file_size < 2_000_000 and (not has_video_attr or (vid_dur <= 3.5 and vid_max_dim <= 512)))):
             return True
-    if mime == "video/webm" and file_size < 2_000_000:
+    if mime == "video/webm" and file_size < 2_000_000 and (not has_video_attr or (vid_dur <= 3.5 and vid_max_dim <= 512)):
         return True
     return False
 
@@ -114,27 +121,44 @@ def is_video_message(message) -> bool:
         return False
     if is_sticker_message(message):
         return False
-    if getattr(message, "gif", None):
+
+    doc = getattr(message, "document", None) or getattr(getattr(message, "media", None), "document", None)
+    mime = (getattr(doc, "mime_type", "") or "").lower() if doc else ""
+    if mime == "image/gif":
         return False
 
-    doc = getattr(message, "document", None)
+    file_size = (getattr(doc, "size", 0) or 0) if doc else (getattr(getattr(message, "file", None), "size", 0) or 0)
+    is_animated = bool(getattr(message, "gif", None))
+    has_video_attr = False
+    vid_dur = 0.0
+    has_video_ext = False
+
     if doc:
         for attr in getattr(doc, "attributes", []) or []:
-            if type(attr).__name__ == "DocumentAttributeAnimated":
-                return False
+            tname = type(attr).__name__
+            if tname == "DocumentAttributeAnimated":
+                is_animated = True
+            elif tname == "DocumentAttributeVideo":
+                has_video_attr = True
+                try:
+                    vid_dur = max(vid_dur, float(getattr(attr, "duration", 0) or 0))
+                except (TypeError, ValueError):
+                    pass
+            file_name = (getattr(attr, "file_name", "") or "").lower()
+            if file_name and any(file_name.endswith(ext) for ext in [".mp4", ".mkv", ".avi", ".mov", ".flv", ".ts", ".m4v", ".3gp", ".webm"]):
+                has_video_ext = True
+
+    # Telegram marks silent/muted MP4 loops with DocumentAttributeAnimated (making message.gif truthy).
+    # Block tiny reaction GIFs (<500 KB & <5s), but allow real muted MP4 videos!
+    if is_animated:
+        if (has_video_attr or mime.startswith("video/")) and ((file_size >= 500_000) or (vid_dur >= 5.0)):
+            return True
+        return False
 
     if getattr(message, "video", None):
         return True
 
-    if doc:
-        mime = (getattr(doc, "mime_type", "") or "").lower()
-        if mime.startswith("video/"):
-            return True
-        for attr in getattr(doc, "attributes", []) or []:
-            if type(attr).__name__ == "DocumentAttributeVideo":
-                return True
-            file_name = (getattr(attr, "file_name", "") or "").lower()
-            if file_name and any(file_name.endswith(ext) for ext in [".mp4", ".mkv", ".avi", ".mov", ".flv", ".ts", ".m4v", ".3gp", ".webm"]):
-                return True
+    if doc and (mime.startswith("video/") or has_video_attr or has_video_ext):
+        return True
 
     return False

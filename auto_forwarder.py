@@ -780,7 +780,16 @@ async def inspect_account_health(acc_id: int | None, force_refresh: bool = False
     except Exception as me_err:
         classify_and_record_account_error(acc_id, me_err, detail="get_me")
 
-    # 2. Live check for opening public groups/channels (@username creation capacity)
+    # 2. Live check for total joined dialogs & opening public groups/channels (@username creation capacity)
+    if info["joined_count"] is None:
+        try:
+            d_probe = await uc.get_dialogs(limit=1)
+            tot_d = getattr(d_probe, "total", None)
+            if tot_d is not None:
+                info["joined_count"] = int(tot_d)
+        except Exception:
+            pass
+
     try:
         pub_res = await uc(functions.channels.GetAdminedPublicChannelsRequest(check_limit=True))
         pub_chats = getattr(pub_res, "chats", None) or []
@@ -874,10 +883,105 @@ async def check_spambot_live(acc_id: int | None) -> tuple[str, str]:
         classify_and_record_account_error(acc_id, sb_err, detail="@SpamBot")
         return "warning", f"⚠️ @SpamBot চেক করা যায়নি: <code>{h(sb_err)}</code>"
 
+async def probe_group_creation_status(acc_id: int | None) -> tuple[dict, str, str]:
+    """
+    Diagnoses WHY a Telegram account cannot open/create groups or pages/channels:
+    1. Inspects account health flags, joined capacity (500/1000) & public channel cap (~10/20)
+    2. Safely probes CreateChannelRequest (and immediately deletes the temp chat if created)
+       to capture exact FloodWait / ChannelsTooMuchError / UserRestrictedError / PeerFloodError
+    3. Queries @SpamBot live verdict
+    Returns (health_info, spambot_note, probe_verdict_html).
+    """
+    health_info = await inspect_account_health(acc_id, force_refresh=True)
+    if not acc_id:
+        return health_info, "", "🔌 আগে একটি টেলিগ্রাম অ্যাকাউন্ট কানেক্ট করুন।"
+    uc = user_clients.get(acc_id)
+    if uc is None or not health_info.get("connected"):
+        return health_info, "", "🔴 অ্যাকাউন্টটি অফলাইন বা সেশন বিচ্ছিন্ন আছে — পুনরায় লগইন করুন।"
+
+    _, sb_note = await check_spambot_live(acc_id)
+    health_info = await inspect_account_health(acc_id, force_refresh=False)
+
+    verdict = ""
+    try:
+        created = await uc(functions.channels.CreateChannelRequest(
+            title="Temp Diag Check",
+            about="Temporary creation diagnostic",
+            megagroup=True,
+        ))
+        created_chats = getattr(created, "chats", None) or []
+        if created_chats:
+            try:
+                await uc(functions.channels.DeleteChannelRequest(created_chats[0]))
+            except Exception:
+                pass
+        clear_account_health_issue(acc_id, "group_create_flood")
+        if health_info.get("public_limit_reached"):
+            verdict = (
+                "🟡 <b>প্রাইভেট গ্রুপ খোলা যাচ্ছে, কিন্তু পাবলিক গ্রুপ/পেজ সীমা পূর্ণ!</b>\n"
+                "• আপনার অ্যাকাউন্টে সর্বোচ্চ সংখ্যক পাবলিক @username গ্রুপ/চ্যানেল (~১০টি) হয়ে গেছে।\n"
+                "• সমাধান: প্রাইভেট গ্রুপ খুলুন অথবা পুরোনো কোনো পাবলিক গ্রুপের @username রিমুভ করুন।"
+            )
+        else:
+            verdict = (
+                "🟢 <b>লাইভ টেস্ট সফল: নতুন গ্রুপ ও পেজ/চ্যানেল খোলা যাচ্ছে!</b>\n"
+                "<i>(টেস্টের জন্য তৈরি টেম্পোরারি গ্রুপটি সাথে সাথেই ডিলিট করা হয়েছে।)</i>"
+            )
+    except FloodWaitError as fl:
+        record_account_rate_limit(
+            acc_id, "group_create", fl.seconds, "নতুন গ্রুপ/পেজ খোলা (CreateChannel)",
+            "দ্রুত বা বেশি গ্রুপ/চ্যানেল খোলার চেষ্টা করায় টেলিগ্রাম সাময়িক বিরতি দিয়েছে",
+        )
+        record_account_health_issue(
+            acc_id, "group_create_flood", "গ্রুপ/পেজ খোলায় টেলিগ্রাম কুলডাউন",
+            f"{format_duration_bn(fl.seconds)} অপেক্ষার পর আবার গ্রুপ/পেজ খোলা যাবে।",
+            severity="critical",
+        )
+        unlock_bst = datetime.fromtimestamp(time.time() + fl.seconds, tz=BST_TZ).strftime("%I:%M %p, %d %b")
+        verdict = (
+            f"🔴 <b>গ্রুপ/পেজ খোলায় টেলিগ্রাম সাময়িক ব্লক (FloodWait) দিয়েছে!</b>\n"
+            f"• <b>অপেক্ষা করতে হবে:</b> <code>{format_duration_bn(fl.seconds)}</code> (খুলবে: <b>{unlock_bst}</b>)\n"
+            f"• <b>সমাধান:</b> এই সময় শেষ হওয়া পর্যন্ত নতুন গ্রুপ তৈরি বন্ধ রাখুন অথবা অন্য অ্যাকাউন্ট ব্যবহার করুন।"
+        )
+    except tl_errors.ChannelsTooMuchError as ctm:
+        classify_and_record_account_error(acc_id, ctm, detail="গ্রুপ/পেজ খোলা টেস্ট")
+        m_ch = health_info.get("max_channels", 500)
+        verdict = (
+            f"🔴 <b>অ্যাকাউন্টের সর্বোচ্চ গ্রুপ/চ্যানেল সীমা ({m_ch}টি) পূর্ণ!</b>\n"
+            f"• একসাথে অনেক গ্রুপে জয়েন থাকায় টেলিগ্রাম নতুন গ্রুপ/পেজ খুলতে দিচ্ছে না।\n"
+            f"• সমাধান: টুলস মেনু থেকে <b>০-ভিডিও</b> বা <b>&lt;৫০ ভিডিও</b> অপ্রয়োজনীয় গ্রুপ লিভ করুন।"
+        )
+    except tl_errors.ChannelsAdminPublicTooMuchError as cpm:
+        classify_and_record_account_error(acc_id, cpm, detail="পাবলিক গ্রুপ/পেজ খোলা টেস্ট")
+        verdict = (
+            "🔴 <b>পাবলিক গ্রুপ/পেজ (@username) খোলার সীমা পূর্ণ!</b>\n"
+            "• আপনার অ্যাকাউন্টে সর্বোচ্চ পাবলিক চ্যানেল/গ্রুপ সংখ্যা পূর্ণ হয়েছে।\n"
+            "• সমাধান: পুরোনো কোনো পাবলিক গ্রুপ থেকে @username সরিয়ে প্রাইভেট করুন বা অন্য অ্যাকাউন্ট দিয়ে খুলুন।"
+        )
+    except Exception as cr_err:
+        classify_and_record_account_error(acc_id, cr_err, detail="গ্রুপ/পেজ খোলা টেস্ট")
+        err_name = type(cr_err).__name__
+        err_low = str(cr_err).lower()
+        if "restricted" in err_low or "peer_flood" in err_low or "frozen" in err_low or "too_many" in err_low:
+            verdict = (
+                f"🔴 <b>টেলিগ্রাম এই অ্যাকাউন্টে গ্রুপ/পেজ খোলা সীমিত করেছে!</b>\n"
+                f"• <b>কারণ:</b> <code>{h(err_name)}: {h(str(cr_err)[:140])}</code>\n"
+                f"• <b>সমাধান:</b> নিচের @SpamBot রিপোর্ট দেখুন — নতুন/স্প্যাম-ফ্ল্যাগড অ্যাকাউন্টে কিছুদিন স্বাভাবিক চ্যাট করার পর অথবা @SpamBot-এ আপিল করে এটি ঠিক হয়।"
+            )
+        else:
+            verdict = (
+                f"⚠️ <b>গ্রুপ/পেজ খোলা যাচ্ছে না:</b> <code>{h(err_name)}</code>\n"
+                f"• বিস্তারিত: <code>{h(str(cr_err)[:160])}</code>"
+            )
+
+    health_info = await inspect_account_health(acc_id, force_refresh=False)
+    return health_info, sb_note, verdict
+
 def build_rate_limit_text_and_buttons(
     prof_key: str,
     health_info: dict | None = None,
     spambot_note: str = "",
+    group_probe_note: str = "",
 ) -> tuple[str, list]:
     profile = get_profile(prof_key)
     acc_id = profile.get("active_account_id")
@@ -996,11 +1100,14 @@ def build_rate_limit_text_and_buttons(
             t_str = datetime.fromtimestamp(iss["ts"], tz=BST_TZ).strftime("%I:%M %p")
             lines.append(f"{idx_i}. {ic} <b>{h(iss['label'])}</b>{det_i} [{t_str}]\n   ↳ {h(iss['reason'])}")
 
+    if group_probe_note:
+        lines.append(f"\n🧪 <b>গ্রুপ/পেজ খোলা লাইভ ডায়াগনস্টিক:</b>\n{group_probe_note}")
+
     sb_display = spambot_note or health_info.get("spambot_summary") or ""
     if sb_display:
         lines.append(f"\n🛡️ <b>@SpamBot যাচাই:</b>\n{sb_display}")
     elif st_code not in ("no_account", "offline"):
-        lines.append("\n💡 <i>গ্রুপ খোলা, মেসেজ বা স্প্যাম-রেস্ট্রিকশন অফিশিয়ালি যাচাই করতে নিচের <b>🛡️ @SpamBot লাইভ চেক</b> চাপুন।</i>")
+        lines.append("\n💡 <i>গ্রুপ/পেজ কেন খোলা যাচ্ছে না বা স্প্যাম-রেস্ট্রিকশন আছে কিনা তা সরাসরি যাচাই করতে নিচের <b>🧪 গ্রুপ/পেজ খোলা টেস্ট</b> বা <b>🛡️ @SpamBot চেক</b> চাপুন।</i>")
 
     if expired:
         lines.append("\n📜 <b>সাম্প্রতিক শেষ হওয়া রেট-লিমিটসমূহ:</b>")
@@ -1012,6 +1119,7 @@ def build_rate_limit_text_and_buttons(
             )
 
     btns = [
+        [Button.inline("🧪 গ্রুপ/পেজ কেন খোলা যাচ্ছে না (লাইভ চেক)", f"rl_grp:{prof_key}".encode())],
         [
             Button.inline("🔄 সময় ও হেলথ রিফ্রেশ", f"rl:{prof_key}".encode()),
             Button.inline("🛡️ @SpamBot লাইভ চেক", f"rl_sb:{prof_key}".encode()),
@@ -1246,9 +1354,6 @@ def is_eligible_media(message, profile: dict) -> bool:
     is_vid = is_video_message(message)
     m_filter = profile.get("media_filter", "video_only")
     if m_filter != "all_media":
-        # Filter reaction GIFs / tiny silent animated loops (<500 KB) when video_only
-        if getattr(message, "gif", None) and fsize and fsize < 500_000:
-            return False
         if not is_vid:
             return False
 
@@ -3481,6 +3586,9 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
     copied = 0
     scanned = 0
     skipped_dup = 0
+    skipped_sticker = 0
+    skipped_filter = 0
+    skipped_protected = 0
     skipped_other = 0
     failed = 0
     cur_expected = 0
@@ -3488,6 +3596,30 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
     unsaved_ops = 0
     last_cooldown_at = 0
     state_lock = asyncio.Lock()
+
+    def _classify_ineligible(msg) -> None:
+        nonlocal skipped_sticker, skipped_filter, skipped_other
+        if not msg or not getattr(msg, "media", None):
+            skipped_other += 1
+        elif is_sticker_message(msg) or (getattr(msg, "gif", None) and not is_video_message(msg)):
+            skipped_sticker += 1
+        elif is_video_message(msg):
+            skipped_filter += 1
+        else:
+            skipped_other += 1
+
+    def _skip_summary_line() -> str:
+        parts_s = [f"♻️ ডুপ্লিকেট বাদ: <code>{skipped_dup}</code>"]
+        if skipped_sticker:
+            parts_s.append(f"🎭 স্টিকার/GIF: <code>{skipped_sticker}</code>")
+        if skipped_filter:
+            parts_s.append(f"🎛️ ফিল্টার বাদ: <code>{skipped_filter}</code>")
+        if skipped_protected:
+            parts_s.append(f"🔒 প্রোটেক্টেড বাদ: <code>{skipped_protected}</code>")
+        if skipped_other or (not skipped_sticker and not skipped_filter and not skipped_protected):
+            parts_s.append(f"⏭️ অন্যান্য বাদ: <code>{skipped_other}</code>")
+        parts_s.append(f"⚠️ ব্যর্থ: <code>{failed}</code>")
+        return " | ".join(parts_s)
 
     async def sync_flood_cb(secs: int):
         await wait_out_flood(
@@ -3517,7 +3649,7 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
                 f"📥 সোর্স: <code>{len(source_ids)}</code> টি | 📤 টার্গেট: <code>{len(target_ids)}</code> টি\n"
                 f"🎬 বর্তমান চ্যাট: <b>{h(current_title)}</b>{exp_txt}\n"
                 f"🔎 স্ক্যান: <code>{scanned}</code> | ✅ ফরোয়ার্ড: <code>{copied}</code> টি\n"
-                f"♻️ ডুপ্লিকেট বাদ: <code>{skipped_dup}</code> | 🚫 স্টিকার/অন্যান্য বাদ: <code>{skipped_other}</code> | ⚠️ ব্যর্থ: <code>{failed}</code>\n\n"
+                f"{_skip_summary_line()}\n\n"
                 f"🚀 <i>টার্বো পাইপলাইন সক্রিয়...</i>",
                 buttons=[[Button.inline("🛑 সিঙ্ক থামান (Stop)", f"stop:{prof_key}".encode())]]
             )
@@ -3624,7 +3756,7 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
                             sync_state["scanned"] = scanned
 
                             if not is_eligible_media(msg, profile):
-                                skipped_other += 1
+                                _classify_ineligible(msg)
                                 if scanned % 80 == 0:
                                     await maybe_update_progress(s_title, "ব্যাচ স্ক্যান")
                                 continue
@@ -3697,7 +3829,7 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
                     # Stage B (Restricted/Protected or fallback items): 2x Prefetch + 2x Upload Workers
                     if not profile.get("allow_download_reupload", True):
                         logger.info(f"⚡ [{prof_key}] Protected Download-Reupload OFF -> skipping Stage B on [{s_title}] (0 Render bandwidth used)")
-                        skipped_other += len(fallback_seed_msgs)
+                        skipped_protected += len(fallback_seed_msgs)
                         continue
                     if sync_state["should_stop"] or (limit_count and copied >= limit_count):
                         continue
@@ -3739,7 +3871,7 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
                                     sync_state["scanned"] = scanned
 
                                     if not is_eligible_media(msg, profile):
-                                        skipped_other += 1
+                                        _classify_ineligible(msg)
                                         continue
                                     fp = get_media_fingerprint(msg)
                                     if dup_on and fp:
@@ -3857,14 +3989,19 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
             pass
     else:
         status_hdr = "🛑 <b>সিঙ্ক বন্ধ করা হয়েছে!</b>" if sync_state["should_stop"] else "🎉 <b>মাল্টি-সিঙ্ক সফলভাবে সম্পন্ন হয়েছে!</b>"
+        hint_note = ""
+        if copied == 0 and skipped_filter > 0:
+            hint_note = "\n\n💡 <i>অ্যাক্টিভ ভিডিও ফিল্টারের কারণে ভিডিও বাদ পড়েছে — চাইলে 🎛️ ফিল্টার থেকে 'সব ভিডিও (০)' বা রিসেট চাপুন।</i>"
+        elif copied == 0 and skipped_protected > 0:
+            hint_note = "\n\n💡 <i>সোর্স গ্রুপ প্রোটেক্টেড হওয়ায় ও 'ডাউনলোড-আপলোড' বন্ধ থাকায় স্কিপ হয়েছে — ⚙️ সেটিংস থেকে চালু করতে পারেন।</i>"
         try:
             await bot_client.edit_message(
                 reply_chat_id,
                 status_msg_id,
                 f"{status_hdr}\n\n"
                 f"🔎 মোট স্ক্যান: <code>{scanned}</code> টি | ✅ ফরোয়ার্ড: <code>{copied}</code> টি\n"
-                f"♻️ ডুপ্লিকেট বাদ: <code>{skipped_dup}</code> | 🚫 স্টিকার/অন্যান্য বাদ: <code>{skipped_other}</code> | ⚠️ ব্যর্থ: <code>{failed}</code>\n"
-                f"📊 সর্বমোট ফরোয়ার্ড: <code>{profile.get('forwarded_count', 0)}</code> টি",
+                f"{_skip_summary_line()}\n"
+                f"📊 সর্বমোট ফরোয়ার্ড: <code>{profile.get('forwarded_count', 0)}</code> টি{hint_note}",
                 buttons=[[Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())]]
             )
         except Exception:
@@ -3877,7 +4014,7 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
                     status_msg_id,
                     f"🛑 <b>সিঙ্ক তাৎক্ষণিকভাবে বন্ধ করা হয়েছে!</b>\n\n"
                     f"🔎 মোট স্ক্যান: <code>{scanned}</code> টি | ✅ ফরোয়ার্ড: <code>{copied}</code> টি\n"
-                    f"♻️ ডুপ্লিকেট বাদ: <code>{skipped_dup}</code> | 🚫 স্টিকার/অন্যান্য বাদ: <code>{skipped_other}</code> | ⚠️ ব্যর্থ: <code>{failed}</code>\n"
+                    f"{_skip_summary_line()}\n"
                     f"📊 সর্বমোট ফরোয়ার্ড: <code>{profile.get('forwarded_count', 0)}</code> টি",
                     buttons=[[Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())]]
                 )
@@ -5444,16 +5581,19 @@ def get_main_menu_buttons(prof_key: str, is_private: bool = True):
             Button.inline("🔇 সব গ্রুপ মিউট", f"mute_all:{prof_key}:1".encode()),
             Button.inline("🔊 সব গ্রুপ আনমিউট", f"mute_all:{prof_key}:0".encode()),
         ],
-        [Button.inline(
-            f"⏳ রেট-লিমিট ({len(get_account_rate_limit_entries(acc_id)[0])}টি সক্রিয় 🔴)"
-            if get_account_rate_limit_entries(acc_id)[0]
-            else (
-                f"🚨 অ্যাকাউন্ট সতর্কতা ({len(get_account_health_issues(acc_id))}টি সমস্যা)"
-                if get_account_health_issues(acc_id)
-                else "⏳ রেট-লিমিট স্ট্যাটাস"
+        [
+            Button.inline(
+                f"⏳ রেট-লিমিট ({len(get_account_rate_limit_entries(acc_id)[0])}টি সক্রিয় 🔴)"
+                if get_account_rate_limit_entries(acc_id)[0]
+                else (
+                    f"🚨 অ্যাকাউন্ট সতর্কতা ({len(get_account_health_issues(acc_id))}টি সমস্যা)"
+                    if get_account_health_issues(acc_id)
+                    else "⏳ রেট-লিমিট স্ট্যাটাস"
+                ),
+                f"rl:{prof_key}".encode(),
             ),
-            f"rl:{prof_key}".encode(),
-        )],
+            Button.inline("🩺 গ্রুপ খোলার সমস্যা চেক", f"rl_grp:{prof_key}".encode()),
+        ],
         [Button.inline("📊 টুলস, ক্লিনআপ ও পরিসংখ্যান", f"tools:{prof_key}".encode())],
         [
             Button.inline("👤 অ্যাকাউন্ট ম্যানেজার", f"acc:{prof_key}".encode()),
@@ -7406,6 +7546,16 @@ async def bot_callback_handler(event):
         _, sb_note = await check_spambot_live(acc_id)
         health_info = await inspect_account_health(acc_id, force_refresh=False)
         txt, btns = build_rate_limit_text_and_buttons(prof_key, health_info=health_info, spambot_note=sb_note)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "rl_grp":
+        acc_id = profile.get("active_account_id")
+        await event.answer("🧪 গ্রুপ/পেজ খোলার সমস্যা লাইভ যাচাই করা হচ্ছে...", alert=False)
+        health_info, sb_note, grp_note = await probe_group_creation_status(acc_id)
+        txt, btns = build_rate_limit_text_and_buttons(
+            prof_key, health_info=health_info, spambot_note=sb_note, group_probe_note=grp_note
+        )
         await safe_edit_message(event, txt, buttons=btns)
         return
 
