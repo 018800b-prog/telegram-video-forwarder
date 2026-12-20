@@ -5577,23 +5577,6 @@ def get_main_menu_buttons(prof_key: str, is_private: bool = True):
             ),
         ],
         [Button.inline("👤 ইউজার নাম আনুন", f"ue_src:{prof_key}:0".encode())],
-        [
-            Button.inline("🔇 সব গ্রুপ মিউট", f"mute_all:{prof_key}:1".encode()),
-            Button.inline("🔊 সব গ্রুপ আনমিউট", f"mute_all:{prof_key}:0".encode()),
-        ],
-        [
-            Button.inline(
-                f"⏳ রেট-লিমিট ({len(get_account_rate_limit_entries(acc_id)[0])}টি সক্রিয় 🔴)"
-                if get_account_rate_limit_entries(acc_id)[0]
-                else (
-                    f"🚨 অ্যাকাউন্ট সতর্কতা ({len(get_account_health_issues(acc_id))}টি সমস্যা)"
-                    if get_account_health_issues(acc_id)
-                    else "⏳ রেট-লিমিট স্ট্যাটাস"
-                ),
-                f"rl:{prof_key}".encode(),
-            ),
-            Button.inline("🩺 গ্রুপ খোলার সমস্যা চেক", f"rl_grp:{prof_key}".encode()),
-        ],
         [Button.inline("📊 টুলস, ক্লিনআপ ও পরিসংখ্যান", f"tools:{prof_key}".encode())],
         [
             Button.inline("👤 অ্যাকাউন্ট ম্যানেজার", f"acc:{prof_key}".encode()),
@@ -5775,6 +5758,19 @@ def build_tools_and_stats_text_and_buttons(prof_key: str) -> tuple[str, list]:
         [
             Button.inline("🔇 সব গ্রুপ মিউট", f"mute_all:{prof_key}:1".encode()),
             Button.inline("🔊 সব গ্রুপ আনমিউট", f"mute_all:{prof_key}:0".encode()),
+        ],
+        [
+            Button.inline(
+                f"⏳ রেট-লিমিট ({len(get_account_rate_limit_entries(acc_id)[0])}টি সক্রিয় 🔴)"
+                if get_account_rate_limit_entries(acc_id)[0]
+                else (
+                    f"🚨 অ্যাকাউন্ট সতর্কতা ({len(get_account_health_issues(acc_id))}টি সমস্যা)"
+                    if get_account_health_issues(acc_id)
+                    else "⏳ রেট-লিমিট স্ট্যাটাস"
+                ),
+                f"rl:{prof_key}".encode(),
+            ),
+            Button.inline("🩺 গ্রুপ খোলার সমস্যা চেক", f"rl_grp:{prof_key}".encode()),
         ],
         [Button.inline("🗑️ <৫০ ভিডিও গ্রুপ ডিলিট (১ ক্লিক)", f"clean_lt:{prof_key}:50".encode())],
         [Button.inline("🔒 প্রোটেক্টেড সোর্স চেক", f"chk_restr:{prof_key}".encode())],
