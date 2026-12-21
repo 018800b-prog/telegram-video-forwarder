@@ -30,6 +30,8 @@ import html
 import json
 import math
 import time
+import zlib
+import base64
 import random
 import hashlib
 import struct
@@ -157,6 +159,7 @@ def make_default_profile(owner_chat_id: int, account_id: int | None = None, seed
             "max_duration_sec": 0,
             "min_video_quality": 0,
             "skip_link_videos": False,
+            "blocked_keywords": [],
             "duplicate_protection": True,
             "notify_on_forward": True,
             "seen_fingerprints": [],
@@ -185,6 +188,7 @@ def make_default_profile(owner_chat_id: int, account_id: int | None = None, seed
         "max_duration_sec": 0,
         "min_video_quality": 0,
         "skip_link_videos": False,
+        "blocked_keywords": [],
         "duplicate_protection": True,
         "notify_on_forward": True,
         "seen_fingerprints": [],
@@ -194,6 +198,77 @@ def make_default_profile(owner_chat_id: int, account_id: int | None = None, seed
         "forwarded_count": 0,
         "notify_chat_id": owner_chat_id,
     }
+
+def _sanitize_profile_dict(pk: str, prof: dict) -> dict:
+    prof.setdefault("active_account_id", None)
+    prof.setdefault("target_ids", [])
+    prof.setdefault("target_titles", {})
+    prof.setdefault("source_ids", [])
+    prof.setdefault("source_titles", {})
+    prof.setdefault("caption_mode", "original")
+    prof.setdefault("media_filter", "video_only")
+    prof.setdefault("auto_forward_enabled", True)
+    prof.setdefault("auto_join_links", True)
+    prof.setdefault("auto_remove_banned", True)
+    prof.setdefault("auto_mute_joined", True)
+    prof.setdefault("allow_download_reupload", True)
+    prof.setdefault("max_video_mb", 0)
+    prof.setdefault("min_video_mb", 0)
+    prof.setdefault("min_duration_sec", 0)
+    prof.setdefault("max_duration_sec", 0)
+    prof.setdefault("min_video_quality", 0)
+    prof.setdefault("skip_link_videos", False)
+    prof.setdefault("blocked_keywords", [])
+    if not isinstance(prof["blocked_keywords"], list):
+        prof["blocked_keywords"] = []
+    prof.setdefault("duplicate_protection", True)
+    prof.setdefault("notify_on_forward", True)
+    prof.setdefault("seen_fingerprints", [])
+    prof.setdefault("auto_joined_groups", [])
+    if not isinstance(prof["auto_joined_groups"], list):
+        prof["auto_joined_groups"] = []
+    prof.setdefault("removed_banned_logs", [])
+    if not isinstance(prof["removed_banned_logs"], list):
+        prof["removed_banned_logs"] = []
+    prof.setdefault("reupload_bytes", 0)
+    prof.setdefault("forwarded_count", 0)
+    prof.setdefault("notify_chat_id", int(pk) if pk.lstrip("-").isdigit() else DEFAULT_OWNER_ID)
+
+    clean_tgts = []
+    for tid in prof["target_ids"]:
+        stid = sanitize_chat_id_value(tid)
+        if stid not in clean_tgts:
+            clean_tgts.append(stid)
+    prof["target_ids"] = clean_tgts
+    return prof
+
+def decode_backup_payload(raw_data: bytes | str) -> dict | None:
+    """Decodes either raw UTF-8 JSON backup bytes/str or a TFB1:<base64-zlib> portable token."""
+    if raw_data is None:
+        return None
+    if isinstance(raw_data, (bytes, bytearray)):
+        try:
+            text = bytes(raw_data).decode("utf-8", errors="ignore").strip()
+        except Exception:
+            return None
+    else:
+        text = str(raw_data).strip()
+    if not text:
+        return None
+    if text.startswith("TFB1:"):
+        token_body = text[5:].strip()
+        try:
+            pad = "=" * (-len(token_body) % 4)
+            raw_json = zlib.decompress(base64.urlsafe_b64decode(token_body + pad)).decode("utf-8")
+            obj = json.loads(raw_json)
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
+    try:
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
 
 def load_state() -> dict:
     state = {"accounts": {}, "profiles": {}, "bot_known_chats": {}}
@@ -208,11 +283,24 @@ def load_state() -> dict:
                     state["bot_known_chats"] = loaded.get("bot_known_chats", {})
         except Exception as e:
             logger.error(f"Error loading bot_state.json: {e}")
+    else:
+        # Optional zero-touch restore from BACKUP_STATE env var after ephemeral container restarts
+        env_bkp = os.getenv("BACKUP_STATE", "").strip()
+        if env_bkp:
+            loaded_env = decode_backup_payload(env_bkp)
+            if isinstance(loaded_env, dict):
+                if isinstance(loaded_env.get("accounts"), dict):
+                    state["accounts"] = loaded_env["accounts"]
+                if isinstance(loaded_env.get("profiles"), dict):
+                    state["profiles"] = loaded_env["profiles"]
+                if isinstance(loaded_env.get("bot_known_chats"), dict):
+                    state["bot_known_chats"] = loaded_env["bot_known_chats"]
+                logger.info("✅ Restored bot state from BACKUP_STATE environment variable.")
 
-    # One-time migration from legacy settings.json if owner profile not present
+    # One-time migration from legacy settings.json if owner profile not present (no stale hardcoded IDs on fresh boot)
     owner_key = str(DEFAULT_OWNER_ID)
     if owner_key not in state["profiles"]:
-        prof = make_default_profile(DEFAULT_OWNER_ID, account_id=DEFAULT_OWNER_ID, seed_defaults=True)
+        prof = make_default_profile(DEFAULT_OWNER_ID, account_id=DEFAULT_OWNER_ID, seed_defaults=False)
         if SETTINGS_FILE.exists():
             try:
                 with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
@@ -232,43 +320,7 @@ def load_state() -> dict:
 
     # Sanitize all loaded profiles
     for pk, prof in state["profiles"].items():
-        prof.setdefault("active_account_id", None)
-        prof.setdefault("target_ids", [])
-        prof.setdefault("target_titles", {})
-        prof.setdefault("source_ids", [])
-        prof.setdefault("source_titles", {})
-        prof.setdefault("caption_mode", "original")
-        prof.setdefault("media_filter", "video_only")
-        prof.setdefault("auto_forward_enabled", True)
-        prof.setdefault("auto_join_links", True)
-        prof.setdefault("auto_remove_banned", True)
-        prof.setdefault("auto_mute_joined", True)
-        prof.setdefault("allow_download_reupload", True)
-        prof.setdefault("max_video_mb", 0)
-        prof.setdefault("min_video_mb", 0)
-        prof.setdefault("min_duration_sec", 0)
-        prof.setdefault("max_duration_sec", 0)
-        prof.setdefault("min_video_quality", 0)
-        prof.setdefault("skip_link_videos", False)
-        prof.setdefault("duplicate_protection", True)
-        prof.setdefault("notify_on_forward", True)
-        prof.setdefault("seen_fingerprints", [])
-        prof.setdefault("auto_joined_groups", [])
-        if not isinstance(prof["auto_joined_groups"], list):
-            prof["auto_joined_groups"] = []
-        prof.setdefault("removed_banned_logs", [])
-        if not isinstance(prof["removed_banned_logs"], list):
-            prof["removed_banned_logs"] = []
-        prof.setdefault("reupload_bytes", 0)
-        prof.setdefault("forwarded_count", 0)
-        prof.setdefault("notify_chat_id", int(pk) if pk.lstrip("-").isdigit() else DEFAULT_OWNER_ID)
-
-        clean_tgts = []
-        for tid in prof["target_ids"]:
-            stid = sanitize_chat_id_value(tid)
-            if stid not in clean_tgts:
-                clean_tgts.append(stid)
-        prof["target_ids"] = clean_tgts
+        _sanitize_profile_dict(pk, prof)
 
     return state
 
@@ -401,9 +453,30 @@ active_link_hunts: dict[str, dict] = {}
 # Pending & active Member Username/Phone Exports ("👤 ইউজার নাম আনুন")
 pending_user_exports: dict[int, dict] = {}
 active_user_exports: dict[str, dict] = {}
-# Pending custom filter text input (e.g. custom min/max video duration) & account group cloning tasks
+# Pending custom filter text input (e.g. custom min/max video duration / keywords) & account group cloning tasks
 pending_filter_inputs: dict[int, dict] = {}
+pending_backups: dict[int, dict] = {}
 active_group_clones: dict[str, dict] = {}
+
+def _clear_pending_prompts(uid: int, keep: str | None = None):
+    """Clears abandoned interactive chat input prompts when switching menus."""
+    if not uid:
+        return
+    if keep != "login":
+        st = pending_logins.pop(uid, None)
+        if st and st.get("client"):
+            try:
+                asyncio.create_task(st["client"].disconnect())
+            except Exception:
+                pass
+    if keep != "hunt":
+        pending_link_hunts.pop(uid, None)
+    if keep != "export":
+        pending_user_exports.pop(uid, None)
+    if keep != "filter":
+        pending_filter_inputs.pop(uid, None)
+    if keep != "backup":
+        pending_backups.pop(uid, None)
 # Deferred leave retries for <51 video chats & active mute/cleanup tasks
 pending_leave_chats: list[tuple[int | None, object, str]] = []
 active_bulk_tools: dict[str, dict] = {}
@@ -1290,14 +1363,20 @@ def get_video_duration_seconds(message) -> float:
     if not message:
         return 0.0
     for doc_src in (getattr(message, "document", None), getattr(getattr(message, "media", None), "document", None)):
-        if doc_src and getattr(doc_src, "attributes", None):
-            for a in doc_src.attributes:
-                dur = getattr(a, "duration", None)
-                if dur is not None:
-                    try:
-                        return max(0.0, float(dur))
-                    except (TypeError, ValueError):
-                        pass
+        attrs = getattr(doc_src, "attributes", None) if doc_src else None
+        if attrs:
+            # Prioritize explicit Video attribute over generic/audio attributes
+            for ordered in (
+                [a for a in attrs if isinstance(a, types.DocumentAttributeVideo)],
+                [a for a in attrs if not isinstance(a, types.DocumentAttributeVideo)],
+            ):
+                for a in ordered:
+                    dur = getattr(a, "duration", None)
+                    if dur is not None:
+                        try:
+                            return max(0.0, float(dur))
+                        except (TypeError, ValueError):
+                            pass
     vid = getattr(message, "video", None)
     if vid is not None:
         for a in getattr(vid, "attributes", None) or []:
@@ -1314,6 +1393,42 @@ def get_video_duration_seconds(message) -> float:
         except (TypeError, ValueError):
             pass
     return 0.0
+
+def parse_keyword_list_input(raw_text: str) -> list[str]:
+    """Parses comma/newline separated blocked keywords ('0' or 'clear' -> empty list)."""
+    if not raw_text:
+        return []
+    cleaned = raw_text.strip()
+    if cleaned.lower() in ("0", "clear", "off", "none", "রিসেট", "বন্ধ"):
+        return []
+    parts = [p.strip().lower() for p in re.split(r"[,;\n|]+", cleaned)]
+    seen: list[str] = []
+    for p in parts:
+        if p and p not in seen:
+            seen.append(p[:48])
+    return seen[:30]
+
+def message_matches_blocked_keyword(message, blocked_keywords: list[str]) -> str | None:
+    """Returns matched blocked keyword if caption or document filename contains it (case-insensitive)."""
+    if not message or not blocked_keywords:
+        return None
+    haystacks = [
+        getattr(message, "raw_text", None) or getattr(message, "text", None) or "",
+        getattr(getattr(message, "file", None), "name", None) or "",
+    ]
+    doc = getattr(message, "document", None) or getattr(getattr(message, "media", None), "document", None)
+    if doc:
+        for a in getattr(doc, "attributes", None) or []:
+            if isinstance(a, types.DocumentAttributeFilename) and getattr(a, "file_name", None):
+                haystacks.append(a.file_name)
+    combined = " ".join(haystacks).lower()
+    if not combined.strip():
+        return None
+    for kw in blocked_keywords:
+        k = str(kw or "").strip().lower()
+        if k and k in combined:
+            return k
+    return None
 
 def get_video_resolution_tuple(message) -> tuple[int, int]:
     """Extracts (width, height) from video attributes without downloading."""
@@ -1349,6 +1464,10 @@ def is_eligible_media(message, profile: dict) -> bool:
         return False
 
     if profile.get("skip_link_videos", False) and message_has_external_link(message):
+        return False
+
+    blocked_kws = profile.get("blocked_keywords") or []
+    if blocked_kws and message_matches_blocked_keyword(message, blocked_kws):
         return False
 
     is_vid = is_video_message(message)
@@ -2565,6 +2684,7 @@ async def distribute_video(
     target_ids_override: list[int] | None = None,
     defer_save: bool = False,
     flood_cb=None,
+    record_count: bool = True,
 ) -> list[str]:
     """
     Ultra-fast hybrid distributor:
@@ -2803,7 +2923,8 @@ async def distribute_video(
         _cleanup_payload(payload)
 
     if successful_targets:
-        _record_fingerprint_and_count(profile, fp, count=1, defer_save=defer_save)
+        if record_count:
+            _record_fingerprint_and_count(profile, fp, count=1, defer_save=defer_save)
 
         if send_notification and profile.get("notify_on_forward", True):
             notify_id = profile.get("notify_chat_id")
@@ -2928,7 +3049,7 @@ def record_auto_joined_group(
             dlist.insert(0, {
                 "id": int(peer_id),
                 "title": clean_title,
-                "type": "চ্যানেল" if is_ch else "গ্রুপ",
+                "type": "channel" if is_ch else "group",
                 "username": uname,
                 "source": "user",
             })
@@ -3535,7 +3656,8 @@ async def _batch_forward_unrestricted(
         for m in succeeded_msgs:
             res = await distribute_video(
                 src_client, m, source_id, s_title, prof_key,
-                send_notification=False, target_ids_override=bot_only_targets, defer_save=True, flood_cb=flood_cb
+                send_notification=False, target_ids_override=bot_only_targets, defer_save=True, flood_cb=flood_cb,
+                record_count=(user_ok_targets == 0),
             )
             if res:
                 bot_delivered += 1
@@ -3692,11 +3814,12 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
                 if getattr(s_entity, "noforwards", False):
                     restricted_source_chats.add(src_canon)
 
-                # Probe BOTH Video gallery index AND Document files so no video-as-file is ever skipped!
+                # Probe Video gallery, Document files, AND Gif/Animation index (Telegram indexes muted MP4s under InputMessagesFilterGif!)
                 scan_passes: list[tuple[object | None, int, str]] = []
                 if profile.get("media_filter", "video_only") == "video_only":
                     vid_tot = 0
                     doc_tot = 0
+                    gif_tot = 0
                     try:
                         vid_probe = await src_client.get_messages(s_entity, limit=1, filter=types.InputMessagesFilterVideo)
                         vid_tot = getattr(vid_probe, "total", 0) or len(vid_probe)
@@ -3707,10 +3830,17 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
                         doc_tot = getattr(doc_probe, "total", 0) or len(doc_probe)
                     except Exception:
                         pass
+                    try:
+                        gif_probe = await src_client.get_messages(s_entity, limit=1, filter=types.InputMessagesFilterGif)
+                        gif_tot = getattr(gif_probe, "total", 0) or len(gif_probe)
+                    except Exception:
+                        pass
                     if vid_tot > 0:
                         scan_passes.append((types.InputMessagesFilterVideo, vid_tot, "VideoIndex"))
                     if doc_tot > 0:
                         scan_passes.append((types.InputMessagesFilterDocument, doc_tot, "DocIndex"))
+                    if gif_tot > 0:
+                        scan_passes.append((types.InputMessagesFilterGif, gif_tot, "GifIndex"))
                     if not scan_passes:
                         scan_passes.append((None, 0, "FullHistory"))
                 else:
@@ -4279,7 +4409,7 @@ async def resolve_chat_link_for_hunt(
     return ent, freshly_joined, "ok"
 
 async def count_real_videos_in_chat(uc: TelegramClient, ent, min_videos: int = HUNT_MIN_VIDEOS) -> int:
-    """Counts videos in a group/channel via VideoIndex and checks Document-videos if needed."""
+    """Counts videos in a group/channel via VideoIndex, Document-videos, and Muted-MP4 (GifIndex)."""
     vid_count = 0
     try:
         vid_probe = await uc.get_messages(ent, limit=1, filter=types.InputMessagesFilterVideo)
@@ -4292,7 +4422,6 @@ async def count_real_videos_in_chat(uc: TelegramClient, ent, min_videos: int = H
     if vid_count >= min_videos:
         return vid_count
 
-    # Also check video files uploaded as documents if gallery count alone < min_videos
     doc_tot = 0
     try:
         doc_probe = await uc.get_messages(ent, limit=1, filter=types.InputMessagesFilterDocument)
@@ -4302,19 +4431,39 @@ async def count_real_videos_in_chat(uc: TelegramClient, ent, min_videos: int = H
     except Exception:
         doc_tot = 0
 
-    if vid_count + doc_tot < min_videos:
-        return vid_count
-
-    doc_vids = 0
+    gif_tot = 0
     try:
-        async for dm in uc.iter_messages(ent, limit=min(doc_tot, 400), filter=types.InputMessagesFilterDocument):
-            if is_video_message(dm):
-                doc_vids += 1
+        gif_probe = await uc.get_messages(ent, limit=1, filter=types.InputMessagesFilterGif)
+        gif_tot = getattr(gif_probe, "total", 0) or len(gif_probe)
     except FloodWaitError:
         raise
     except Exception:
-        pass
-    return vid_count + doc_vids
+        gif_tot = 0
+
+    if vid_count + doc_tot + gif_tot < min_videos:
+        return vid_count
+
+    extra_vids = 0
+    seen_prev_passes: set[int] = set()
+    for flt, tot in ((types.InputMessagesFilterDocument, doc_tot), (types.InputMessagesFilterGif, gif_tot)):
+        if tot <= 0:
+            continue
+        cur_pass_ids: set[int] = set()
+        try:
+            async for em in uc.iter_messages(ent, limit=min(tot, 400), filter=flt):
+                mid = getattr(em, "id", None)
+                if mid is not None:
+                    if mid in seen_prev_passes:
+                        continue
+                    cur_pass_ids.add(mid)
+                if is_video_message(em):
+                    extra_vids += 1
+        except FloodWaitError:
+            raise
+        except Exception:
+            pass
+        seen_prev_passes.update(cur_pass_ids)
+    return vid_count + extra_vids
 
 async def send_link_hunt_report(
     reply_chat_id: int,
@@ -4853,8 +5002,7 @@ async def prompt_link_hunt(send_or_edit_fn, sender_id: int, prof_key: str, page:
         )
         return
 
-    pending_logins.pop(sender_id, None)
-    pending_user_exports.pop(sender_id, None)
+    _clear_pending_prompts(sender_id, keep="hunt")
     pending_link_hunts[sender_id] = {"prof_key": prof_key, "created_at": time.monotonic()}
 
     # Load ALL joined groups & channels (main + archived) so user can pick ANY joined group, not just own/top 4
@@ -5110,13 +5258,16 @@ async def deliver_user_export_to_target(
 
     chunks = format_user_export_chunks(src_title, records, stats, stop_reason=stop_reason)
 
+    async def _do_send_once(cl: TelegramClient, ent_target, msg_text: str, file_path: Path | None):
+        if file_path is not None:
+            await cl.send_file(ent_target, str(file_path), caption=msg_text)
+        else:
+            await cl.send_message(ent_target, msg_text, link_preview=False)
+
     async def _send_with_fallback(msg_text: str, file_path: Path | None = None):
         nonlocal sender_client, tgt_ent
         try:
-            if file_path is not None:
-                await sender_client.send_file(tgt_ent, str(file_path), caption=msg_text)
-            else:
-                await sender_client.send_message(tgt_ent, msg_text, link_preview=False)
+            await _do_send_once(sender_client, tgt_ent, msg_text, file_path)
             return True, ""
         except FloodWaitError as fl:
             record_account_rate_limit(
@@ -5129,11 +5280,11 @@ async def deliver_user_export_to_target(
             )
             if fl.seconds <= 60:
                 await asyncio.sleep(fl.seconds + 1)
-                if file_path is not None:
-                    await sender_client.send_file(tgt_ent, str(file_path), caption=msg_text)
-                else:
-                    await sender_client.send_message(tgt_ent, msg_text, link_preview=False)
-                return True, ""
+                try:
+                    await _do_send_once(sender_client, tgt_ent, msg_text, file_path)
+                    return True, ""
+                except Exception as fl_retry_err:
+                    return False, str(fl_retry_err)[:120]
             return False, f"রেট-লিমিট ({fl.seconds}s)"
         except (ChatWriteForbiddenError, ChannelPrivateError, PeerIdInvalidError) as perm_err:
             if sender_client is bot_client and uc is not None:
@@ -5141,11 +5292,12 @@ async def deliver_user_export_to_target(
                 if alt_ent is not None:
                     sender_client = uc
                     tgt_ent = alt_ent
-                    if file_path is not None:
-                        await sender_client.send_file(tgt_ent, str(file_path), caption=msg_text)
-                    else:
-                        await sender_client.send_message(tgt_ent, msg_text, link_preview=False)
-                    return True, ""
+                    try:
+                        await _do_send_once(sender_client, tgt_ent, msg_text, file_path)
+                        return True, ""
+                    except Exception as alt_err:
+                        classify_and_record_account_error(acc_id, alt_err, detail=tgt_title)
+                        return False, str(alt_err)[:120]
             classify_and_record_account_error(acc_id if sender_client is uc else None, perm_err, detail=tgt_title)
             return False, f"টার্গেট গ্রুপে মেসেজ পাঠানোর অনুমতি নেই ({type(perm_err).__name__})"
         except Exception as err:
@@ -5342,8 +5494,7 @@ async def prompt_user_export_source(send_or_edit_fn, sender_id: int, prof_key: s
         )
         return
 
-    pending_logins.pop(sender_id, None)
-    pending_link_hunts.pop(sender_id, None)
+    _clear_pending_prompts(sender_id, keep="export")
     pending_user_exports[sender_id] = {"prof_key": prof_key, "step": "WAIT_SOURCE", "created_at": time.monotonic()}
 
     all_items, scan_time = await _load_user_picker_items(acc_id, profile, force_refresh=force_refresh)
@@ -5472,6 +5623,7 @@ def get_filter_summary_badge(profile: dict, short: bool = False) -> str:
     min_mb = int(profile.get("min_video_mb", 0) or 0)
     max_mb = int(profile.get("max_video_mb", 0) or 0)
     min_q = int(profile.get("min_video_quality", 0) or 0)
+    blk_kw = profile.get("blocked_keywords") or []
     if min_d > 0:
         tags.append(f"⏱️ ≥{format_filter_duration_label(min_d)}")
     if max_d > 0:
@@ -5484,6 +5636,8 @@ def get_filter_summary_badge(profile: dict, short: bool = False) -> str:
         tags.append(f"📺 {min_q}p+")
     if profile.get("skip_link_videos", False):
         tags.append("🔗 লিংক-ব্লক")
+    if blk_kw:
+        tags.append(f"🚫 {len(blk_kw)} শব্দ")
     if not tags:
         return "" if short else "সব ভিডিও (কোনো বাধা নেই)"
     return tags[0] if short else " | ".join(tags)
@@ -5594,6 +5748,7 @@ def build_filter_menu_text_and_buttons(prof_key: str) -> tuple[str, list]:
     max_mb = int(p.get("max_video_mb", 0) or 0)
     min_q = int(p.get("min_video_quality", 0) or 0)
     skip_lnk = bool(p.get("skip_link_videos", False))
+    blk_kw = p.get("blocked_keywords") or []
     m_flt = "শুধুমাত্র ভিডিও" if p.get("media_filter", "video_only") == "video_only" else "সব মিডিয়া (ভিডিও + ফটো)"
 
     min_d_st = f"🟢 {format_filter_duration_label(min_d)} বা বেশি" if min_d > 0 else "⚪ বন্ধ (সব ডিউরেশন)"
@@ -5602,6 +5757,8 @@ def build_filter_menu_text_and_buttons(prof_key: str) -> tuple[str, list]:
     max_sz_st = f"🟢 {max_mb} MB পর্যন্ত" if max_mb > 0 else "⚪ সীমাহীন"
     q_st = f"🟢 {min_q}p+ HD" if min_q > 0 else "⚪ সব কোয়ালিটি"
     lnk_st = "🟢 চালু (লিংক থাকলে স্কিপ)" if skip_lnk else "🔴 বন্ধ"
+    kw_disp = ", ".join(str(k) for k in blk_kw[:4]) + (f" (+{len(blk_kw)-4})" if len(blk_kw) > 4 else "")
+    kw_st = f"🟢 {len(blk_kw)}টি শব্দ ({kw_disp})" if blk_kw else "⚪ বন্ধ"
 
     text = (
         f"🎛️ <b>স্মার্ট ভিডিও ফিল্টার ও গ্রুপ ক্লিনআপ</b>\n\n"
@@ -5612,8 +5769,9 @@ def build_filter_menu_text_and_buttons(prof_key: str) -> tuple[str, list]:
         f"📏 <b>ভিডিও সাইজ রেঞ্জ:</b> মিনিমাম {min_sz_st} | সর্বোচ্চ {max_sz_st}\n"
         f"📺 <b>ভিডিও কোয়ালিটি:</b> {q_st}\n"
         f"🔗 <b>লিংক-ক্যাপশন স্কিপ:</b> {lnk_st}\n"
+        f"🚫 <b>ব্লকড কীওয়ার্ড:</b> {h(kw_st)}\n"
         f"🎥 <b>মিডিয়া মোড:</b> {m_flt}\n\n"
-        f"👇 <b>প্রিসেট বেছে নিন অথবা নিজের মতো কাস্টম সময় সেট করুন:</b>"
+        f"👇 <b>প্রিসেট বেছে নিন অথবা নিজের মতো কাস্টম সময়/কীওয়ার্ড সেট করুন:</b>"
     )
 
     def _d_btn(label: str, sec: int):
@@ -5652,6 +5810,7 @@ def build_filter_menu_text_and_buttons(prof_key: str) -> tuple[str, list]:
             Button.inline("🔗 লিংক-ক্যাপশন স্কিপ: চালু" if skip_lnk else "🔗 লিংক-ক্যাপশন স্কিপ: বন্ধ", f"f_slnk:{prof_key}".encode()),
             Button.inline("🎥 শুধু ভিডিও" if p.get("media_filter") != "video_only" else "📁 সব মিডিয়া", f"f_flt:{prof_key}".encode()),
         ],
+        [Button.inline(f"🚫 কীওয়ার্ড ব্লক ({len(blk_kw)}টি)" if blk_kw else "🚫 কীওয়ার্ড ব্লক সেট করুন", f"f_c_kw:{prof_key}".encode())],
         [Button.inline("🗑️ <৫০ ভিডিও গ্রুপ ডিলিট (১ ক্লিক)", f"clean_lt:{prof_key}:50".encode())],
         [
             Button.inline("🗑️ <১০ ভিডিও গ্রুপ", f"clean_lt:{prof_key}:10".encode()),
@@ -5773,12 +5932,23 @@ def build_tools_and_stats_text_and_buttons(prof_key: str) -> tuple[str, list]:
             Button.inline("🩺 গ্রুপ খোলার সমস্যা চেক", f"rl_grp:{prof_key}".encode()),
         ],
         [Button.inline("🗑️ <৫০ ভিডিও গ্রুপ ডিলিট (১ ক্লিক)", f"clean_lt:{prof_key}:50".encode())],
-        [Button.inline("🔒 প্রোটেক্টেড সোর্স চেক", f"chk_restr:{prof_key}".encode())],
-        [Button.inline("🚫 প্রোটেক্টেড সোর্স বাদ দিন", f"drop_restr:{prof_key}".encode())],
-        [Button.inline("🧹 ব্যানড গ্রুপ চেক ও ডিলিট", f"clean_ban:{prof_key}".encode())],
+        [
+            Button.inline("🔍 সোর্স ভিডিও অডিট", f"aud_src:{prof_key}".encode()),
+            Button.inline("🔒 প্রোটেক্টেড সোর্স চেক", f"chk_restr:{prof_key}".encode()),
+        ],
+        [
+            Button.inline("🚫 প্রোটেক্টেড সোর্স বাদ দিন", f"drop_restr:{prof_key}".encode()),
+            Button.inline("🧹 ব্যানড গ্রুপ চেক ও ডিলিট", f"clean_ban:{prof_key}".encode()),
+        ],
         [Button.inline("🗑️ ০-ভিডিও গ্রুপ ছাড়ুন (ক্লিনআপ)", f"leave_zero:{prof_key}".encode())],
-        [Button.inline("📉 ব্যান্ডউইথ মিটার রিসেট", f"rst_bw:{prof_key}".encode())],
-        [Button.inline("♻️ ডুপ্লিকেট ক্যাশ রিসেট করুন", f"clr_dup:{prof_key}".encode())],
+        [
+            Button.inline("💾 ব্যাকআপ নিন", f"bkp_exp:{prof_key}".encode()),
+            Button.inline("📥 ব্যাকআপ রিস্টোর", f"bkp_imp:{prof_key}".encode()),
+        ],
+        [
+            Button.inline("📉 ব্যান্ডউইথ মিটার রিসেট", f"rst_bw:{prof_key}".encode()),
+            Button.inline("♻️ ডুপ্লিকেট ক্যাশ রিসেট করুন", f"clr_dup:{prof_key}".encode()),
+        ],
         [
             Button.inline("🎛️ ফিল্টার", f"flt:{prof_key}".encode()),
             Button.inline("⚙️ সেটিংস", f"cfg:{prof_key}".encode()),
@@ -6005,6 +6175,267 @@ async def run_restricted_source_check_task(
         btns.append([Button.inline("⚙️ সেটিংস", f"cfg:{prof_key}".encode()), Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode())])
         btns.append([Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())])
         await bot_client.edit_message(reply_chat_id, status_msg_id, body, buttons=btns)
+    finally:
+        active_bulk_tools.pop(prof_key, None)
+
+# ==================== STATE BACKUP / RESTORE & SOURCE VIDEO AUDIT ====================
+
+def export_state_backup_payload(compact: bool = False) -> dict:
+    """Exports accounts, profiles, and bot-known chats into a portable JSON-serializable backup."""
+    profiles_out = {}
+    for pk, prof in app_state.get("profiles", {}).items():
+        p_copy = dict(prof)
+        if compact:
+            # Keep backup token compact enough for Render Env Var / single message copy
+            p_copy["seen_fingerprints"] = list(prof.get("seen_fingerprints", [])[-200:])
+            p_copy["auto_joined_groups"] = list(prof.get("auto_joined_groups", [])[:50])
+            p_copy["removed_banned_logs"] = list(prof.get("removed_banned_logs", [])[:20])
+        profiles_out[pk] = p_copy
+    return {
+        "version": 1,
+        "exported_at": now_bst_str(),
+        "accounts": dict(app_state.get("accounts", {})),
+        "profiles": profiles_out,
+        "bot_known_chats": {} if compact else dict(app_state.get("bot_known_chats", {})),
+    }
+
+def encode_backup_token(payload: dict) -> str:
+    """Compresses backup payload into a compact portable TFB1:... string."""
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    comp = zlib.compress(raw, level=9)
+    return "TFB1:" + base64.urlsafe_b64encode(comp).decode("ascii")
+
+async def restore_state_from_backup(payload: dict, reconnect_accounts: bool = True) -> dict:
+    """Validates and restores accounts/profiles from backup payload and connects user sessions."""
+    if not isinstance(payload, dict) or (
+        not isinstance(payload.get("accounts"), dict) and not isinstance(payload.get("profiles"), dict)
+    ):
+        return {"ok": False, "error": "ব্যাকআপ ফরম্যাট সঠিক নয় (accounts/profiles পাওয়া যায়নি)।"}
+
+    acc_in = payload.get("accounts") or {}
+    prof_in = payload.get("profiles") or {}
+    known_in = payload.get("bot_known_chats") or {}
+
+    if isinstance(acc_in, dict):
+        for k, v in acc_in.items():
+            if isinstance(v, dict):
+                app_state["accounts"][str(k)] = dict(v)
+    if isinstance(prof_in, dict):
+        for k, v in prof_in.items():
+            if isinstance(v, dict):
+                app_state["profiles"][str(k)] = _sanitize_profile_dict(str(k), dict(v))
+    if isinstance(known_in, dict):
+        for k, v in known_in.items():
+            if isinstance(v, dict):
+                app_state["bot_known_chats"][str(k)] = dict(v)
+
+    save_state()
+
+    connected_now = 0
+    if reconnect_accounts:
+        for uid_str, acc in list(app_state.get("accounts", {}).items()):
+            try:
+                uid_int = int(uid_str)
+            except (TypeError, ValueError):
+                continue
+            if uid_int not in user_clients and acc.get("session_string"):
+                try:
+                    uid, client = await start_user_account(acc["session_string"], acc.get("phone", ""))
+                    asyncio.create_task(run_client_forever(client, f"User:{uid}"))
+                    connected_now += 1
+                except Exception as conn_e:
+                    logger.warning(f"Restored account {uid_str} connect warning: {conn_e}")
+
+    total_src = sum(len(p.get("source_ids", [])) for p in app_state.get("profiles", {}).values())
+    total_tgt = sum(len(p.get("target_ids", [])) for p in app_state.get("profiles", {}).values())
+    return {
+        "ok": True,
+        "accounts_total": len(app_state.get("accounts", {})),
+        "accounts_connected_now": connected_now,
+        "profiles": len(app_state.get("profiles", {})),
+        "sources": total_src,
+        "targets": total_tgt,
+    }
+
+async def send_state_backup_to_chat(reply_chat_id: int, prof_key: str):
+    """Sends downloadable JSON backup + optional BACKUP_STATE env token hint to chat."""
+    full_payload = export_state_backup_payload(compact=False)
+    compact_payload = export_state_backup_payload(compact=True)
+    token = encode_backup_token(compact_payload)
+
+    bkp_path = TEMP_DIR / f"telegram_forwarder_backup_{int(time.time())}.json"
+    try:
+        with open(bkp_path, "w", encoding="utf-8") as f:
+            json.dump(full_payload, f, ensure_ascii=False, indent=2)
+
+        acc_n = len(full_payload.get("accounts", {}))
+        prof_n = len(full_payload.get("profiles", {}))
+        p = get_profile(prof_key)
+        caption = (
+            f"💾 <b>বটের সম্পূর্ণ ব্যাকআপ ফাইল প্রস্তুত!</b>\n\n"
+            f"👤 <b>অ্যাকাউন্ট:</b> <code>{acc_n}</code> টি | 👥 <b>প্রোফাইল:</b> <code>{prof_n}</code> টি\n"
+            f"📥 <b>সোর্স:</b> <code>{len(p.get('source_ids', []))}</code> টি | 📤 <b>টার্গেট:</b> <code>{len(p.get('target_ids', []))}</code> টি\n\n"
+            f"♻️ <b>কীভাবে রিস্টোর করবেন?</b>\n"
+            f"• বট রিস্টার্ট হলে <code>📊 টুলস → 📥 ব্যাকআপ রিস্টোর</code> চেপে (বা <code>/restore</code> লিখে) এই <code>.json</code> ফাইলটি পাঠিয়ে দিলেই সব ফিরে আসবে!\n"
+            f"⚠️ <i>গুরুত্বপূর্ণ: এই ফাইলে আপনার অ্যাকাউন্ট সেশন আছে — নিরাপদ জায়গায় রাখুন ও কারো সাথে শেয়ার করবেন না।</i>"
+        )
+        await bot_client.send_file(
+            reply_chat_id,
+            str(bkp_path),
+            caption=caption,
+            buttons=[
+                [Button.inline("📥 এখনই রিস্টোর করুন", f"bkp_imp:{prof_key}".encode())],
+                [Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode()), Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode())],
+            ],
+        )
+        if len(token) <= 3400:
+            await bot_client.send_message(
+                reply_chat_id,
+                f"🔑 <b>রেন্ডার (Render) অটো-রিস্টোর টোকেন (ঐচ্ছিক):</b>\n"
+                f"রেন্ডারের Environment Variables-এ <code>BACKUP_STATE</code> নামে নিচের টোকেনটি সেভ করলে বট রিস্টার্ট হলেও অটোমেটিক অ্যাকাউন্ট ও সেটিংস লগইন হয়ে থাকবে:\n\n"
+                f"<code>{h(token)}</code>",
+            )
+    finally:
+        try:
+            bkp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+async def audit_source_videos(prof_key: str, acc_id: int | None, uc: TelegramClient) -> dict:
+    """Inspects each configured source chat for VideoIndex, Doc-videos, Muted MP4 (GifIndex), and filter eligibility."""
+    profile = get_profile(prof_key)
+    source_ids = list(profile.get("source_ids", []))
+    source_titles = profile.get("source_titles", {})
+    items = []
+    tot_vid = 0
+    tot_doc_vid = 0
+    tot_muted = 0
+    tot_restr = 0
+
+    for sid in source_ids:
+        title = source_titles.get(str(sid), str(sid))
+        ent = await get_entity_safe(uc, sid, f"u_{acc_id}" if acc_id else "default")
+        if ent is None:
+            items.append({"id": sid, "title": title, "ok": False, "reason": "অ্যাক্সেস নেই"})
+            continue
+        title = getattr(ent, "title", None) or title
+        restr = bool(getattr(ent, "noforwards", False))
+        if restr:
+            tot_restr += 1
+
+        vid_n = 0
+        doc_vid_n = 0
+        muted_n = 0
+        eligible_sample = 0
+        total_sample = 0
+        try:
+            vp = await uc.get_messages(ent, limit=1, filter=types.InputMessagesFilterVideo)
+            vid_n = getattr(vp, "total", 0) or len(vp)
+        except Exception:
+            pass
+        try:
+            dp = await uc.get_messages(ent, limit=1, filter=types.InputMessagesFilterDocument)
+            doc_tot = getattr(dp, "total", 0) or len(dp)
+            if doc_tot > 0:
+                async for dm in uc.iter_messages(ent, limit=min(doc_tot, 60), filter=types.InputMessagesFilterDocument):
+                    if is_video_message(dm):
+                        doc_vid_n += 1
+                if doc_tot > 60 and doc_vid_n > 0:
+                    doc_vid_n = max(doc_vid_n, int(round(doc_tot * (doc_vid_n / 60))))
+        except Exception:
+            pass
+        try:
+            gp = await uc.get_messages(ent, limit=1, filter=types.InputMessagesFilterGif)
+            gif_tot = getattr(gp, "total", 0) or len(gp)
+            if gif_tot > 0:
+                async for gm in uc.iter_messages(ent, limit=min(gif_tot, 60), filter=types.InputMessagesFilterGif):
+                    if is_video_message(gm):
+                        muted_n += 1
+                if gif_tot > 60 and muted_n > 0:
+                    muted_n = max(muted_n, int(round(gif_tot * (muted_n / 60))))
+        except Exception:
+            pass
+        try:
+            async for sm in uc.iter_messages(ent, limit=25):
+                if is_video_message(sm):
+                    total_sample += 1
+                    if is_eligible_media(sm, profile):
+                        eligible_sample += 1
+        except Exception:
+            pass
+
+        tot_vid += vid_n
+        tot_doc_vid += doc_vid_n
+        tot_muted += muted_n
+        items.append({
+            "id": sid,
+            "title": title,
+            "ok": True,
+            "restricted": restr,
+            "vid_n": vid_n,
+            "doc_vid_n": doc_vid_n,
+            "muted_n": muted_n,
+            "eligible_sample": eligible_sample,
+            "total_sample": total_sample,
+        })
+
+    return {
+        "checked": len(source_ids),
+        "total_vid": tot_vid,
+        "total_doc_vid": tot_doc_vid,
+        "total_muted": tot_muted,
+        "restricted_count": tot_restr,
+        "items": items,
+    }
+
+async def run_source_video_audit_task(prof_key: str, acc_id: int | None, reply_chat_id: int, status_msg_id: int):
+    uc = user_clients.get(acc_id) if acc_id else None
+    try:
+        if uc is None:
+            await bot_client.edit_message(
+                reply_chat_id, status_msg_id,
+                "⚠️ সোর্স অডিট চালাতে আপনার টেলিগ্রাম অ্যাকাউন্ট কানেক্ট থাকতে হবে।",
+                buttons=[[Button.inline("📲 অ্যাকাউন্ট কানেক্ট করুন", f"login:{prof_key}".encode())], [Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode())]],
+            )
+            return
+        profile = get_profile(prof_key)
+        if not profile.get("source_ids"):
+            await bot_client.edit_message(
+                reply_chat_id, status_msg_id,
+                "ℹ️ কোনো সোর্স গ্রুপ সিলেক্ট করা নেই।",
+                buttons=[[Button.inline("📥 সোর্স ম্যানেজার", f"src_pg:{prof_key}:0".encode())], [Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode())]],
+            )
+            return
+
+        res = await audit_source_videos(prof_key, acc_id, uc)
+        lines = [
+            f"🔍 <b>সোর্স ভিডিও অডিট রিপোর্ট ({res['checked']}টি সোর্স)</b>\n",
+            f"🎬 <b>গ্যালারি ভিডিও:</b> <code>{res['total_vid']}</code> | 📁 <b>ডকুমেন্ট ভিডিও:</b> ~<code>{res['total_doc_vid']}</code> | 🎞️ <b>মিউটেড MP4:</b> ~<code>{res['total_muted']}</code>",
+            f"🔒 <b>প্রোটেক্টেড সোর্স:</b> <code>{res['restricted_count']}</code> টি\n",
+        ]
+        for idx, it in enumerate(res["items"][:12], 1):
+            if not it["ok"]:
+                lines.append(f"{idx}. ⚠️ <b>{h(it['title'])}</b> — {h(it['reason'])}")
+                continue
+            mode_tag = "🔒 প্রোটেক্টেড" if it["restricted"] else "⚡ ডিরেক্ট"
+            flt_note = f" | স্যাম্পল পাস: {it['eligible_sample']}/{it['total_sample']}" if it["total_sample"] else ""
+            lines.append(
+                f"{idx}. <b>{h(it['title'])}</b> [{mode_tag}]\n"
+                f"   ↳ 🎬 {it['vid_n']} | 📁 ~{it['doc_vid_n']} | 🎞️ ~{it['muted_n']}{h(flt_note)}"
+            )
+        if len(res["items"]) > 12:
+            lines.append(f"\n<i>...এবং আরও {len(res['items']) - 12}টি সোর্স রয়েছে।</i>")
+
+        await bot_client.edit_message(
+            reply_chat_id,
+            status_msg_id,
+            "\n".join(lines),
+            buttons=[
+                [Button.inline("🚀 এখনই সব সিঙ্ক করুন", f"sync:{prof_key}:0".encode())],
+                [Button.inline("🎛️ ফিল্টার", f"flt:{prof_key}".encode()), Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode())],
+                [Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
+            ],
+        )
     finally:
         active_bulk_tools.pop(prof_key, None)
 
@@ -6860,6 +7291,7 @@ async def run_qr_login_flow(uid: int, chat_id: int, prof_key: str):
                 pass
 
 async def start_inbot_login_prompt(reply_fn, sender_id: int, prof_key: str):
+    _clear_pending_prompts(sender_id, keep="login")
     old = pending_logins.get(sender_id)
     if old and old.get("step") == "WAIT_PHONE" and (time.monotonic() - old.get("created_at", 0) < 2.5):
         return
@@ -7283,6 +7715,50 @@ async def bot_clonegroups_cmd_handler(event):
     txt, btns = build_group_clone_menu_text_and_buttons(prof_key, sender_id=sender_id)
     await event.reply(txt, buttons=btns)
 
+@bot_client.on(events.NewMessage(pattern=r"^/backup(?:@[A-Za-z0-9_]+)?$"))
+async def bot_backup_cmd_handler(event):
+    if event.out or not await is_operator_authorized(event):
+        return
+    if not event.is_private:
+        await event.reply("⚠️ নিরাপত্তার জন্য ব্যাকআপ কমান্ডটি বটের প্রাইভেট ইনবক্সে ব্যবহার করুন।")
+        return
+    prof_key, _ = await resolve_profile_key_from_chat(event)
+    sender_id = getattr(event, "sender_id", None) or event.chat_id
+    _clear_pending_prompts(sender_id)
+    await send_state_backup_to_chat(event.chat_id, prof_key)
+
+@bot_client.on(events.NewMessage(pattern=r"^/restore(?:@[A-Za-z0-9_]+)?$"))
+async def bot_restore_cmd_handler(event):
+    if event.out or not await is_operator_authorized(event):
+        return
+    if not event.is_private:
+        await event.reply("⚠️ নিরাপত্তার জন্য রিস্টোর কমান্ডটি বটের প্রাইভেট ইনবক্সে ব্যবহার করুন।")
+        return
+    prof_key, _ = await resolve_profile_key_from_chat(event)
+    sender_id = getattr(event, "sender_id", None) or event.chat_id
+    _clear_pending_prompts(sender_id, keep="backup")
+    pending_backups[sender_id] = {"prof_key": prof_key, "created_at": time.monotonic()}
+    await event.reply(
+        "📥 <b>বট ব্যাকআপ রিস্টোর</b>\n\n"
+        "আগে নেওয়া আপনার <code>telegram_forwarder_backup_*.json</code> ফাইলটি এখানে পাঠান (অথবা <code>TFB1:...</code> রিস্টোর টোকেন পেস্ট করুন):\n"
+        "<i>ফাইলটি প্রসেস হওয়ার সাথে সাথেই সব অ্যাকাউন্ট ও সেটিংস চালু হয়ে যাবে।</i>",
+        buttons=[[Button.inline("❌ বাতিল করুন", f"bkp_can:{prof_key}".encode())]],
+    )
+
+@bot_client.on(events.NewMessage(pattern=r"^/audit(?:@[A-Za-z0-9_]+)?$"))
+async def bot_audit_cmd_handler(event):
+    if event.out or not await is_operator_authorized(event):
+        return
+    prof_key, _ = await resolve_profile_key_from_chat(event)
+    acc_id = get_profile(prof_key).get("active_account_id")
+    if prof_key in active_bulk_tools:
+        await event.reply("⚠️ একটি টুল কাজ ইতিমধ্যেই চলছে, অনুগ্রহ করে একটু অপেক্ষা করুন।")
+        return
+    status_msg = await event.reply("🔍 <b>সব সোর্স গ্রুপের ভিডিও ধরন ও ফিল্টার অডিট করা হচ্ছে...</b>")
+    active_bulk_tools[prof_key] = asyncio.create_task(
+        run_source_video_audit_task(prof_key, acc_id, event.chat_id, status_msg.id)
+    )
+
 # ==================== BOT CALLBACK HANDLER ====================
 
 @bot_client.on(events.CallbackQuery)
@@ -7419,9 +7895,7 @@ async def bot_callback_handler(event):
     profile = get_profile(prof_key)
 
     if cmd == "home":
-        pending_link_hunts.pop(cb_uid, None)
-        pending_user_exports.pop(cb_uid, None)
-        pending_filter_inputs.pop(cb_uid, None)
+        _clear_pending_prompts(cb_uid)
         await event.answer()
         await safe_edit_message(event, get_main_menu_text(prof_key), buttons=get_main_menu_buttons(prof_key, is_private=event.is_private))
         return
@@ -7529,6 +8003,7 @@ async def bot_callback_handler(event):
         return
 
     if cmd == "rl":
+        _clear_pending_prompts(cb_uid)
         acc_id = profile.get("active_account_id")
         await event.answer("🔄 রেট-লিমিট ও অ্যাকাউন্ট হেলথ চেক হচ্ছে...", alert=False)
         health_info = await inspect_account_health(acc_id, force_refresh=True)
@@ -7546,6 +8021,7 @@ async def bot_callback_handler(event):
         return
 
     if cmd == "rl_grp":
+        _clear_pending_prompts(cb_uid)
         acc_id = profile.get("active_account_id")
         await event.answer("🧪 গ্রুপ/পেজ খোলার সমস্যা লাইভ যাচাই করা হচ্ছে...", alert=False)
         health_info, sb_note, grp_note = await probe_group_creation_status(acc_id)
@@ -7556,6 +8032,7 @@ async def bot_callback_handler(event):
         return
 
     if cmd == "aj_pg":
+        _clear_pending_prompts(cb_uid)
         pg = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
         await render_auto_joined_page(event, prof_key, page=pg)
         return
@@ -7650,7 +8127,56 @@ async def bot_callback_handler(event):
         return
 
     if cmd == "tools":
+        _clear_pending_prompts(cb_uid)
         await event.answer()
+        txt, btns = build_tools_and_stats_text_and_buttons(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "aud_src":
+        _clear_pending_prompts(cb_uid)
+        if prof_key in active_bulk_tools:
+            await event.answer("⚠️ একটি কাজ ইতিমধ্যেই চলছে, একটু অপেক্ষা করুন!", alert=True)
+            return
+        acc_id = profile.get("active_account_id")
+        await event.answer("🔍 সোর্স ভিডিও অডিট শুরু হচ্ছে...", alert=False)
+        status_msg = await safe_edit_message(
+            event,
+            "🔍 <b>সব সোর্স গ্রুপের ভিডিও ধরন ও ফিল্টার অডিট করা হচ্ছে...</b>",
+        )
+        msg_id = status_msg.id if status_msg else event.message_id
+        active_bulk_tools[prof_key] = asyncio.create_task(
+            run_source_video_audit_task(prof_key, acc_id, event.chat_id, msg_id)
+        )
+        return
+
+    if cmd == "bkp_exp":
+        _clear_pending_prompts(cb_uid)
+        if not getattr(event, "is_private", True):
+            await event.answer("⚠️ নিরাপত্তার জন্য বটের প্রাইভেট ইনবক্স থেকে ব্যাকআপ নিন!", alert=True)
+            return
+        await event.answer("💾 ব্যাকআপ ফাইল তৈরি হচ্ছে...", alert=False)
+        await send_state_backup_to_chat(event.chat_id, prof_key)
+        return
+
+    if cmd == "bkp_imp":
+        if not getattr(event, "is_private", True):
+            await event.answer("⚠️ নিরাপত্তার জন্য বটের প্রাইভেট ইনবক্সে গিয়ে রিস্টোর করুন!", alert=True)
+            return
+        _clear_pending_prompts(cb_uid, keep="backup")
+        pending_backups[cb_uid] = {"prof_key": prof_key, "created_at": time.monotonic()}
+        await event.answer()
+        await safe_edit_message(
+            event,
+            "📥 <b>বট ব্যাকআপ রিস্টোর</b>\n\n"
+            "এখন চ্যাটে আপনার আগে সেভ করা <code>telegram_forwarder_backup_*.json</code> ফাইলটি পাঠান (অথবা <code>TFB1:...</code> টোকেন পেস্ট করুন):",
+            buttons=[[Button.inline("❌ বাতিল করুন", f"bkp_can:{prof_key}".encode())]],
+        )
+        return
+
+    if cmd == "bkp_can":
+        pending_backups.pop(cb_uid, None)
+        await event.answer("❌ রিস্টোর বাতিল হয়েছে")
         txt, btns = build_tools_and_stats_text_and_buttons(prof_key)
         await safe_edit_message(event, txt, buttons=btns)
         return
@@ -7718,7 +8244,7 @@ async def bot_callback_handler(event):
         return
 
     if cmd == "flt":
-        pending_filter_inputs.pop(cb_uid, None)
+        _clear_pending_prompts(cb_uid)
         await event.answer()
         txt, btns = build_filter_menu_text_and_buttons(prof_key)
         await safe_edit_message(event, txt, buttons=btns)
@@ -7742,9 +8268,11 @@ async def bot_callback_handler(event):
         return
 
     if cmd == "f_c_dur":
+        _clear_pending_prompts(cb_uid, keep="filter")
         field = parts[2] if len(parts) > 2 else "min"
         pending_filter_inputs[cb_uid] = {
             "prof_key": prof_key,
+            "mode": "dur",
             "field": field,
             "created_at": time.monotonic(),
         }
@@ -7758,6 +8286,26 @@ async def bot_callback_handler(event):
             f"• <code>1m</code> বা <code>2 মিনিট</code> → ১ বা ২ মিনিট\n"
             f"• <code>1:30</code> → ১ মিনিট ৩০ সেকেন্ড\n"
             f"• <code>0</code> → ফিল্টার বন্ধ (সব ভিডিও)",
+            buttons=[[Button.inline("❌ বাতিল করুন", f"f_can:{prof_key}".encode())]],
+        )
+        return
+
+    if cmd == "f_c_kw":
+        _clear_pending_prompts(cb_uid, keep="filter")
+        pending_filter_inputs[cb_uid] = {
+            "prof_key": prof_key,
+            "mode": "kw",
+            "field": "blocked_keywords",
+            "created_at": time.monotonic(),
+        }
+        cur_kw = ", ".join(profile.get("blocked_keywords") or []) or "কোনোটি সেট নেই"
+        await event.answer()
+        await safe_edit_message(
+            event,
+            f"🚫 <b>কীওয়ার্ড ব্লক ফিল্টার সেট করুন</b>\n\n"
+            f"যেকোনো ভিডিওর ক্যাপশন বা ফাইলের নামে নিচের শব্দগুলোর কোনোটি থাকলে সেই ভিডিও স্বয়ংক্রিয়ভাবে বাদ (স্কিপ) যাবে।\n\n"
+            f"📌 <b>বর্তমান ব্লক লিস্ট:</b> <code>{h(cur_kw)}</code>\n\n"
+            f"✍️ এখন কমা (<code>,</code>) দিয়ে শব্দগুলো লিখে পাঠান (যেমন: <code>promo, 1xbet, vip, paid</code>) অথবা বন্ধ করতে <code>0</code> পাঠান:",
             buttons=[[Button.inline("❌ বাতিল করুন", f"f_can:{prof_key}".encode())]],
         )
         return
@@ -7830,6 +8378,7 @@ async def bot_callback_handler(event):
         profile["max_video_mb"] = 0
         profile["min_video_quality"] = 0
         profile["skip_link_videos"] = False
+        profile["blocked_keywords"] = []
         profile["media_filter"] = "video_only"
         save_state()
         await event.answer("♻️ সব ভিডিও ফিল্টার রিসেট করা হয়েছে!")
@@ -7838,6 +8387,7 @@ async def bot_callback_handler(event):
         return
 
     if cmd == "xg_menu":
+        _clear_pending_prompts(cb_uid)
         await event.answer()
         txt, btns = build_group_clone_menu_text_and_buttons(prof_key, sender_id=cb_uid)
         await safe_edit_message(event, txt, buttons=btns)
@@ -7920,6 +8470,7 @@ async def bot_callback_handler(event):
         return
 
     if cmd == "cfg":
+        _clear_pending_prompts(cb_uid)
         await event.answer()
         await safe_edit_message(event, get_settings_text(prof_key), buttons=get_settings_buttons(prof_key))
         return
@@ -7965,10 +8516,12 @@ async def bot_callback_handler(event):
         return
 
     if cmd == "acc":
+        _clear_pending_prompts(cb_uid)
         await render_account_manager(event, prof_key)
         return
 
     if cmd == "sw_acc":
+        _clear_pending_prompts(cb_uid)
         new_acc_id = int(parts[2])
         if new_acc_id in user_clients or str(new_acc_id) in app_state["accounts"]:
             profile["active_account_id"] = new_acc_id
@@ -7984,22 +8537,23 @@ async def bot_callback_handler(event):
         if not event.is_private:
             await event.answer("ইনবক্সে গিয়ে লগইন করুন!", alert=True)
             return
-        pending_link_hunts.pop(cb_uid, None)
-        pending_user_exports.pop(cb_uid, None)
-        pending_filter_inputs.pop(cb_uid, None)
+        _clear_pending_prompts(cb_uid, keep="login")
         await event.answer()
         await start_inbot_login_prompt(event.respond, event.sender_id, prof_key)
         return
 
     if cmd == "src_pg":
+        _clear_pending_prompts(cb_uid)
         await render_sources_page(event, prof_key, int(parts[2]))
         return
 
     if cmd == "tgt_pg":
+        _clear_pending_prompts(cb_uid)
         await render_targets_page(event, prof_key, int(parts[2]))
         return
 
     if cmd == "scan_src":
+        _clear_pending_prompts(cb_uid)
         await render_sources_page(event, prof_key, 0, force_refresh=True)
         return
 
@@ -8196,6 +8750,10 @@ async def bot_message_handler(event):
                         raise RuntimeError("সেশন স্ট্রিংটি বৈধ নয় বা মেয়াদ শেষ।")
                     st["client"] = tmp_client
                     await complete_inbot_login(event.sender_id, st, event.chat_id)
+                    try:
+                        await wait_msg.delete()
+                    except Exception:
+                        pass
                 except Exception as sess_err:
                     await tmp_client.disconnect()
                     await bot_client.edit_message(event.chat_id, wait_msg.id, f"❌ সেশন যুক্ত করা যায়নি: <code>{h(sess_err)}</code>")
@@ -8289,7 +8847,7 @@ async def bot_message_handler(event):
                 await event.reply(f"❌ পাসওয়ার্ড ভুল হয়েছে: <code>{h(e)}</code>\nআবার সঠিক পাসওয়ার্ড দিন:")
             return
 
-    # 1a. Handle active custom filter duration prompt
+    # 1a. Handle active custom filter prompt (duration or blocked keywords)
     hunt_sender_key = getattr(event, "sender_id", None) or event.chat_id
     if hunt_sender_key in pending_filter_inputs and raw_text:
         fi = pending_filter_inputs[hunt_sender_key]
@@ -8297,7 +8855,20 @@ async def bot_message_handler(event):
         if raw_text == "❌ বাতিল করুন":
             pending_filter_inputs.pop(hunt_sender_key, None)
             txt, btns = build_filter_menu_text_and_buttons(f_pk)
-            await event.reply("❌ কাস্টম সময় ইনপুট বাতিল হয়েছে।\n\n" + txt, buttons=btns)
+            await event.reply("❌ কাস্টম ইনপুট বাতিল হয়েছে।\n\n" + txt, buttons=btns)
+            return
+        if fi.get("mode") == "kw":
+            kws = parse_keyword_list_input(raw_text)
+            pending_filter_inputs.pop(hunt_sender_key, None)
+            f_prof = get_profile(f_pk)
+            f_prof["blocked_keywords"] = kws
+            save_state()
+            kw_summary = ", ".join(kws) if kws else "বন্ধ (কোনো শব্দ ব্লক নয়)"
+            txt, btns = build_filter_menu_text_and_buttons(f_pk)
+            await event.reply(
+                f"✅ <b>ব্লকড কীওয়ার্ড আপডেট হয়েছে:</b> <code>{h(kw_summary)}</code>\n\n{txt}",
+                buttons=btns,
+            )
             return
         secs = parse_duration_input(raw_text)
         if secs is None:
@@ -8320,6 +8891,54 @@ async def bot_message_handler(event):
         await event.reply(
             f"✅ <b>{kind_lbl} ভিডিও সময় সেট হয়েছে:</b> <code>{h(lbl_str)}</code>\n\n{txt}",
             buttons=btns,
+        )
+        return
+
+    # 1a-bkp. Handle active state backup restore (.json file or TFB1:... token) in Private DM
+    if event.is_private and hunt_sender_key in pending_backups:
+        b_st = pending_backups[hunt_sender_key]
+        b_pk = b_st["prof_key"]
+        if raw_text == "❌ বাতিল করুন":
+            pending_backups.pop(hunt_sender_key, None)
+            txt, btns = build_tools_and_stats_text_and_buttons(b_pk)
+            await event.reply("❌ রিস্টোর বাতিল হয়েছে।\n\n" + txt, buttons=btns)
+            return
+        raw_payload = None
+        doc = getattr(event.message, "document", None)
+        if doc is not None:
+            fname = (getattr(getattr(event.message, "file", None), "name", None) or "").lower()
+            if not fname or fname.endswith(".json"):
+                try:
+                    raw_bytes = await bot_client.download_media(event.message, file=bytes)
+                    raw_payload = decode_backup_payload(raw_bytes)
+                except Exception:
+                    raw_payload = None
+        elif raw_text:
+            raw_payload = decode_backup_payload(raw_text)
+
+        if not raw_payload:
+            await event.reply(
+                "⚠️ সঠিক ব্যাকআপ <code>.json</code> ফাইল বা <code>TFB1:...</code> টোকেন পাওয়া যায়নি। আবার চেষ্টা করুন:",
+                buttons=[[Button.inline("❌ বাতিল করুন", f"bkp_can:{b_pk}".encode())]],
+            )
+            return
+
+        pending_backups.pop(hunt_sender_key, None)
+        wait_bkp = await event.reply("⏳ ব্যাকআপ রিস্টোর করা হচ্ছে ও অ্যাকাউন্ট কানেক্ট হচ্ছে...")
+        r_res = await restore_state_from_backup(raw_payload, reconnect_accounts=True)
+        if not r_res.get("ok"):
+            await bot_client.edit_message(event.chat_id, wait_bkp.id, f"❌ রিস্টোর ব্যর্থ: <code>{h(r_res.get('error', 'unknown'))}</code>")
+            return
+        await bot_client.edit_message(
+            event.chat_id,
+            wait_bkp.id,
+            f"✅ <b>ব্যাকআপ সফলভাবে রিস্টোর সম্পন্ন!</b>\n\n"
+            f"👤 <b>মোট অ্যাকাউন্ট:</b> <code>{r_res['accounts_total']}</code> টি (নতুন কানেক্ট: <code>{r_res['accounts_connected_now']}</code>)\n"
+            f"📥 <b>সোর্স:</b> <code>{r_res['sources']}</code> টি | 📤 <b>টার্গেট:</b> <code>{r_res['targets']}</code> টি",
+            buttons=[
+                [Button.inline("🔄 সব গ্রুপ স্ক্যান", f"scan_src:{b_pk}".encode())],
+                [Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{b_pk}".encode())],
+            ],
         )
         return
 
@@ -8441,13 +9060,22 @@ async def bot_message_handler(event):
                 continue
             active_canons = {to_canonical_id(sid) for sid in profile.get("source_ids", [])}
             if canon_chat_id in active_canons and is_eligible_media(event.message, profile):
-                # Only handle via bot_client if profile has no connected userbot in this chat
+                # Prefer Userbot handler to avoid downloading >20MB / missing direct Cloud forward when Userbot is a member
                 acc_id = profile.get("active_account_id")
                 has_userbot_in_chat = False
                 if acc_id and acc_id in user_clients:
                     uc_cache = dialog_caches.get(acc_id, {}).get("list", [])
                     if any(to_canonical_id(item["id"]) == canon_chat_id for item in uc_cache):
                         has_userbot_in_chat = True
+                    else:
+                        # Give concurrent Userbot listener / dialog cache warm-up a brief head start
+                        await asyncio.sleep(0.6)
+                        if (prof_key, canon_chat_id, event.message.id) in recent_dispatched:
+                            has_userbot_in_chat = True
+                        elif not uc_cache:
+                            refreshed_items, _ = await scan_account_dialogs(acc_id, force_refresh=False)
+                            if any(to_canonical_id(item["id"]) == canon_chat_id for item in refreshed_items):
+                                has_userbot_in_chat = True
                 if not has_userbot_in_chat:
                     s_titles = profile.get("source_titles", {})
                     s_title = s_titles.get(str(event.chat_id), s_titles.get(str(canon_chat_id), "Channel"))
@@ -8560,6 +9188,10 @@ async def pending_login_reaper():
             fst = pending_filter_inputs.get(uid)
             if fst and (now - fst.get("created_at", now) > 600):
                 pending_filter_inputs.pop(uid, None)
+        for uid in list(pending_backups.keys()):
+            bst = pending_backups.get(uid)
+            if bst and (now - bst.get("created_at", now) > 600):
+                pending_backups.pop(uid, None)
 
 async def handle_health(reader, writer):
     try:
@@ -8612,6 +9244,7 @@ async def main():
         try:
             uid, client = await start_user_account(SESSION_STRING)
             asyncio.create_task(run_client_forever(client, f"User:{uid}"))
+            asyncio.create_task(scan_account_dialogs(uid, force_refresh=False))
         except Exception as e:
             logger.error(f"Failed starting primary SESSION_STRING client: {e}")
 
@@ -8622,6 +9255,7 @@ async def main():
             try:
                 uid, client = await start_user_account(acc["session_string"], acc.get("phone", ""))
                 asyncio.create_task(run_client_forever(client, f"User:{uid}"))
+                asyncio.create_task(scan_account_dialogs(uid, force_refresh=False))
             except Exception as e:
                 logger.warning(f"Saved account {uid_str} failed to connect: {e}")
 
