@@ -182,6 +182,10 @@ def make_default_profile(owner_chat_id: int, account_id: int | None = None, seed
         "auto_remove_banned": True,
         "auto_mute_joined": True,
         "allow_download_reupload": True,
+        "bandwidth_limit_mb": 3500,
+        "bandwidth_guard_notified": False,
+        "caption_watermark": "",
+        "sync_speed_mode": "balanced",
         "max_video_mb": 0,
         "min_video_mb": 0,
         "min_duration_sec": 0,
@@ -189,6 +193,8 @@ def make_default_profile(owner_chat_id: int, account_id: int | None = None, seed
         "min_video_quality": 0,
         "skip_link_videos": False,
         "blocked_keywords": [],
+        "require_keywords_enabled": False,
+        "required_keywords": [],
         "duplicate_protection": True,
         "notify_on_forward": True,
         "seen_fingerprints": [],
@@ -212,6 +218,11 @@ def _sanitize_profile_dict(pk: str, prof: dict) -> dict:
     prof.setdefault("auto_remove_banned", True)
     prof.setdefault("auto_mute_joined", True)
     prof.setdefault("allow_download_reupload", True)
+    prof.setdefault("bandwidth_limit_mb", 3500)
+    prof.setdefault("bandwidth_guard_notified", False)
+    prof.setdefault("caption_watermark", "")
+    if prof.get("sync_speed_mode") not in ("safe", "balanced", "turbo"):
+        prof["sync_speed_mode"] = "balanced"
     prof.setdefault("max_video_mb", 0)
     prof.setdefault("min_video_mb", 0)
     prof.setdefault("min_duration_sec", 0)
@@ -221,6 +232,10 @@ def _sanitize_profile_dict(pk: str, prof: dict) -> dict:
     prof.setdefault("blocked_keywords", [])
     if not isinstance(prof["blocked_keywords"], list):
         prof["blocked_keywords"] = []
+    prof.setdefault("require_keywords_enabled", False)
+    prof.setdefault("required_keywords", [])
+    if not isinstance(prof["required_keywords"], list):
+        prof["required_keywords"] = []
     prof.setdefault("duplicate_protection", True)
     prof.setdefault("notify_on_forward", True)
     prof.setdefault("seen_fingerprints", [])
@@ -480,12 +495,72 @@ def _clear_pending_prompts(uid: int, keep: str | None = None):
 # Deferred leave retries for <51 video chats & active mute/cleanup tasks
 pending_leave_chats: list[tuple[int | None, object, str]] = []
 active_bulk_tools: dict[str, dict] = {}
+active_kw_searches: dict[str, dict] = {}
+last_kw_matched_groups: dict[str, list[dict]] = {}
 # Per-profile active bulk sync tracking
 active_syncs: dict[str, dict] = {}
 # Deduplicate dual delivery when both Userbot & Bot see the same source post
 recent_dispatched: dict[tuple[str, int, int], float] = {}
 # Cache canonical IDs of source chats that forbid direct cloud forwarding (avoids wasted RPC per video)
 restricted_source_chats: set[int] = set()
+# Cooldown map for unwritable/banned (client_key, canonical_target_id) -> unlock timestamp
+unwritable_target_until: dict[tuple[str, int], float] = {}
+
+def is_target_write_cooled_down(client_key: str, tgt_id: int) -> bool:
+    key = (str(client_key), to_canonical_id(tgt_id))
+    until = unwritable_target_until.get(key, 0.0)
+    if until > time.time():
+        return True
+    unwritable_target_until.pop(key, None)
+    return False
+
+def mark_target_write_cooldown(client_key: str, tgt_id: int, seconds: int = 600):
+    now = time.time()
+    if len(unwritable_target_until) > 500:
+        for k in [k for k, t in unwritable_target_until.items() if t <= now]:
+            unwritable_target_until.pop(k, None)
+    unwritable_target_until[(str(client_key), to_canonical_id(tgt_id))] = now + max(30, int(seconds))
+
+def check_and_enforce_bandwidth_limit(profile: dict, prof_key: str) -> bool:
+    """Auto-pauses Download-Reupload if monthly Render bandwidth guard limit is reached."""
+    if not profile.get("allow_download_reupload", True):
+        return False
+    limit_mb = int(profile.get("bandwidth_limit_mb", 3500) or 0)
+    if limit_mb <= 0:
+        return True
+    used_bytes = int(profile.get("reupload_bytes", 0) or 0)
+    limit_bytes = limit_mb * 1024 * 1024
+    if used_bytes < limit_bytes:
+        return True
+
+    profile["allow_download_reupload"] = False
+    already_notified = bool(profile.get("bandwidth_guard_notified", False))
+    profile["bandwidth_guard_notified"] = True
+    save_state()
+    logger.warning(
+        f"🛡️ [{prof_key}] Render bandwidth guard triggered ({format_size(used_bytes)} >= {limit_mb} MB) -> paused Download-Reupload"
+    )
+    if not already_notified and profile.get("notify_chat_id") and bot_client.is_connected():
+        notify_id = profile["notify_chat_id"]
+        async def _notify_guard():
+            try:
+                await bot_client.send_message(
+                    notify_id,
+                    f"🛡️ <b>Render ৫ GB ফ্রি ব্যান্ডউইথ সুরক্ষা চালু হয়েছে!</b>\n\n"
+                    f"ডাউনলোড-আপলোড ডেটা খরচ <code>{h(format_size(used_bytes))}</code> (লিমিট: <code>{limit_mb} MB</code>) পূর্ণ হওয়ায় Render অ্যাকাউন্ট সাসপেন্ড হওয়া থেকে বাঁচাতে <b>ডাউনলোড-আপলোড স্বয়ংক্রিয়ভাবে বন্ধ</b> করা হয়েছে।\n\n"
+                    f"⚡ <b>ভালো খবর:</b> ডিরেক্ট অটো-ফরোয়ার্ড কোনো ডাটা ছাড়াই চলতে থাকবে!",
+                    buttons=[
+                        [Button.inline("📉 ব্যান্ডউইথ মিটার রিসেট", f"rst_bw:{prof_key}".encode())],
+                        [Button.inline("⚙️ সেটিংস", f"cfg:{prof_key}".encode()), Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode())],
+                    ],
+                )
+            except Exception:
+                pass
+        try:
+            asyncio.create_task(_notify_guard())
+        except RuntimeError:
+            pass
+    return False
 # Per-account FloodWait unlock epoch timestamp & adaptive batch spacing delay
 account_flood_until: dict[int, float] = {}
 account_pace_delay: dict[int, float] = {}
@@ -1408,27 +1483,56 @@ def parse_keyword_list_input(raw_text: str) -> list[str]:
             seen.append(p[:48])
     return seen[:30]
 
-def message_matches_blocked_keyword(message, blocked_keywords: list[str]) -> str | None:
-    """Returns matched blocked keyword if caption or document filename contains it (case-insensitive)."""
-    if not message or not blocked_keywords:
+def message_matches_any_keyword(message, keywords: list[str], extra_text: str = "") -> str | None:
+    """Returns matched keyword if caption, document filename, or extra_text contains any keyword."""
+    if not keywords:
         return None
-    haystacks = [
-        getattr(message, "raw_text", None) or getattr(message, "text", None) or "",
-        getattr(getattr(message, "file", None), "name", None) or "",
-    ]
-    doc = getattr(message, "document", None) or getattr(getattr(message, "media", None), "document", None)
-    if doc:
-        for a in getattr(doc, "attributes", None) or []:
-            if isinstance(a, types.DocumentAttributeFilename) and getattr(a, "file_name", None):
-                haystacks.append(a.file_name)
+    haystacks = []
+    if extra_text:
+        haystacks.append(str(extra_text))
+    if message is not None:
+        haystacks.extend([
+            getattr(message, "raw_text", None) or getattr(message, "text", None) or "",
+            getattr(getattr(message, "file", None), "name", None) or "",
+        ])
+        doc = getattr(message, "document", None) or getattr(getattr(message, "media", None), "document", None)
+        if doc:
+            for a in getattr(doc, "attributes", None) or []:
+                if isinstance(a, types.DocumentAttributeFilename) and getattr(a, "file_name", None):
+                    haystacks.append(a.file_name)
     combined = " ".join(haystacks).lower()
     if not combined.strip():
         return None
-    for kw in blocked_keywords:
+    for kw in keywords:
         k = str(kw or "").strip().lower()
         if k and k in combined:
             return k
     return None
+
+def message_matches_blocked_keyword(message, blocked_keywords: list[str]) -> str | None:
+    """Returns matched blocked keyword if caption or document filename contains it (case-insensitive)."""
+    return message_matches_any_keyword(message, blocked_keywords) if message else None
+
+def format_chat_address(ent, chat_id: int, profile: dict | None = None) -> str:
+    """Returns a shareable group/channel address (t.me/username, saved invite link, or t.me/c/... ID link)."""
+    uname = getattr(ent, "username", None) if ent is not None else None
+    if not uname and ent is not None:
+        for uobj in getattr(ent, "usernames", None) or []:
+            if getattr(uobj, "active", True) and getattr(uobj, "username", None):
+                uname = uobj.username
+                break
+    if uname:
+        return f"https://t.me/{uname} (@{uname})"
+
+    pid = normalize_peer_id(ent, fallback_id=chat_id) if ent is not None else int(chat_id or 0)
+    canon = to_canonical_id(pid)
+    if profile:
+        for aj in profile.get("auto_joined_groups", []) or []:
+            if to_canonical_id(aj.get("id", 0)) == canon and aj.get("link"):
+                return str(aj["link"])
+    if str(pid).startswith("-100") and canon:
+        return f"https://t.me/c/{canon} (ID: {pid})"
+    return f"ID: {pid}"
 
 def get_video_resolution_tuple(message) -> tuple[int, int]:
     """Extracts (width, height) from video attributes without downloading."""
@@ -1469,6 +1573,14 @@ def is_eligible_media(message, profile: dict) -> bool:
     blocked_kws = profile.get("blocked_keywords") or []
     if blocked_kws and message_matches_blocked_keyword(message, blocked_kws):
         return False
+
+    if profile.get("require_keywords_enabled", False):
+        req_kws = profile.get("required_keywords") or []
+        if req_kws:
+            cid = getattr(message, "chat_id", None) or 0
+            src_title_hint = (profile.get("source_titles", {}) or {}).get(str(cid), "")
+            if not message_matches_any_keyword(message, req_kws, extra_text=src_title_hint):
+                return False
 
     is_vid = is_video_message(message)
     m_filter = profile.get("media_filter", "video_only")
@@ -1517,14 +1629,29 @@ def get_media_fingerprint(message) -> str:
         return f"f_{message.file.size}_{getattr(message.file, 'name', '')}"
     return ""
 
-def safe_caption_and_entities(message, caption_mode: str):
-    """Extract caption within Telegram's 1024-char limit preserving formatting entities safely"""
-    if caption_mode != "original":
+def safe_caption_and_entities(message, caption_mode: str, watermark: str = ""):
+    """Extract caption within Telegram's 1024-char limit supporting original, append-watermark, or clean modes."""
+    if caption_mode == "none":
         return None, None
     raw = (getattr(message, "message", None) or "").strip()
+    wm = str(watermark or "").strip()
+    entities = getattr(message, "entities", None)
+
+    if caption_mode == "append" and wm:
+        if not raw:
+            return wm[:1020], None
+        suffix = f"\n\n{wm}"
+        max_orig = max(0, 1020 - len(suffix))
+        if len(raw) <= max_orig:
+            return raw + suffix, entities
+        trimmed = raw[:max(0, max_orig - 3)] + "..." if max_orig > 3 else raw[:max_orig]
+        valid_entities = [e for e in entities if (e.offset + e.length) <= len(trimmed)] if entities else None
+        return trimmed + suffix, valid_entities or None
+
+    if caption_mode != "original":
+        return None, None
     if not raw:
         return None, None
-    entities = getattr(message, "entities", None)
     if len(raw) <= 1020:
         return raw, entities
     truncated = raw[:1017] + "..."
@@ -2370,6 +2497,18 @@ def _cleanup_payload(payload: dict | None):
         except Exception:
             pass
 
+async def _refresh_message_if_expired(client: TelegramClient, peer, message):
+    """Re-fetches message by ID to obtain a fresh file_reference if available."""
+    if not client or not peer or not message or not getattr(message, "id", None):
+        return None
+    try:
+        fresh = await client.get_messages(peer, ids=message.id)
+        if isinstance(fresh, list):
+            fresh = fresh[0] if fresh else None
+        return fresh
+    except Exception:
+        return None
+
 async def fast_download_video(
     client: TelegramClient,
     message,
@@ -2383,9 +2522,30 @@ async def fast_download_video(
     """
     doc = getattr(message, "document", None)
     file_size = getattr(doc, "size", 0) if doc else 0
+    ref_target = source_peer or getattr(message, "chat_id", None) or getattr(message, "peer_id", None)
     if not doc or file_size < FAST_CHUNK_SIZE:
-        dl = await client.download_media(message, file=str(dest_path))
-        return Path(dl) if dl and os.path.exists(dl) else None
+        cur_small = message
+        for small_try in range(2):
+            try:
+                dl = await client.download_media(cur_small, file=str(dest_path))
+                return Path(dl) if dl and os.path.exists(dl) else None
+            except (tl_errors.FileReferenceExpiredError, tl_errors.FilerefUpgradeNeededError):
+                if small_try == 0:
+                    fresh = await _refresh_message_if_expired(client, ref_target, cur_small)
+                    if fresh:
+                        cur_small = fresh
+                        continue
+                logger.warning(f"Skipping expired/self-destruct small media msg={getattr(message, 'id', '?')}")
+                return None
+            except Exception as sm_e:
+                if "file reference" in str(sm_e).lower() and small_try == 0:
+                    fresh = await _refresh_message_if_expired(client, ref_target, cur_small)
+                    if fresh:
+                        cur_small = fresh
+                        continue
+                logger.warning(f"Small media download error msg={getattr(message, 'id', '?')}: {sm_e}")
+                return None
+        return None
 
     loc = types.InputDocumentFileLocation(doc.id, doc.access_hash, doc.file_reference, "")
     state = {"dc_id": doc.dc_id, "sender": None, "exported": False}
@@ -2393,7 +2553,6 @@ async def fast_download_video(
     sem = asyncio.Semaphore(concurrency)
     offsets = list(range(0, file_size, FAST_CHUNK_SIZE))
     fh = None
-    ref_target = source_peer or getattr(message, "chat_id", None) or getattr(message, "peer_id", None)
 
     async def ensure_sender(force_reborrow: bool = False):
         async with state_lock:
@@ -2714,7 +2873,9 @@ async def distribute_video(
         return []
 
     caption_text, caption_entities = safe_caption_and_entities(
-        message, profile.get("caption_mode", "original")
+        message,
+        profile.get("caption_mode", "original"),
+        watermark=profile.get("caption_watermark", ""),
     )
 
     acc_id = profile.get("active_account_id")
@@ -2759,6 +2920,8 @@ async def distribute_video(
         target_title = profile.get("target_titles", {}).get(str(tgt_id), str(tgt_id))
 
         for u_client, u_key in get_candidates(tgt_id):
+            if is_target_write_cooled_down(u_key, tgt_id):
+                continue
             tgt_ent = await get_entity_safe(u_client, tgt_id, u_key)
             if not tgt_ent:
                 continue
@@ -2831,35 +2994,51 @@ async def distribute_video(
 
                 # B2: Direct SendMedia cloud copy if B1 didn't handle & source still unrestricted
                 if src_canon not in restricted_source_chats:
-                    try:
-                        sent_msg = await upload_file_with_retry(
-                            u_client, tgt_ent, message.media,
-                            caption_text, caption_entities, flood_cb=flood_cb
-                        )
-                        if sent_msg:
-                            reusable_cloud_media = sent_msg.media
-                            reusable_cloud_client = u_client
-                            return target_title
-                    except ChatForwardsRestrictedError as e:
-                        restricted_source_chats.add(src_canon)
-                        logger.info(f"Source restricted ({type(e).__name__}) -> switching to turbo transfer")
-                    except (ChatWriteForbiddenError, ChannelPrivateError, PeerIdInvalidError):
-                        continue
-                    except Exception as e:
-                        classify_and_record_account_error(_resolve_client_uid(u_client), e, detail=target_title)
-                        err_s = str(e).lower()
-                        if "protected chat" in err_s or "forwards" in err_s or "chat_forwards_restricted" in err_s:
+                    cur_b2_media = message.media
+                    for _b2_try in range(2):
+                        try:
+                            sent_msg = await upload_file_with_retry(
+                                u_client, tgt_ent, cur_b2_media,
+                                caption_text, caption_entities, flood_cb=flood_cb
+                            )
+                            if sent_msg:
+                                reusable_cloud_media = sent_msg.media
+                                reusable_cloud_client = u_client
+                                return target_title
+                            break
+                        except ChatForwardsRestrictedError as e:
                             restricted_source_chats.add(src_canon)
-                            logger.info("Protected chat cached -> turbo transfer")
-                        elif "file reference" in err_s:
-                            pass
-                        elif "peer" in err_s or "write" in err_s or "admin" in err_s:
-                            continue
-                        else:
-                            logger.warning(f"Direct forward error on {u_key}: {e}")
+                            logger.info(f"Source restricted ({type(e).__name__}) -> switching to turbo transfer")
+                            break
+                        except (ChatWriteForbiddenError, ChannelPrivateError, PeerIdInvalidError, tl_errors.UserBannedInChannelError):
+                            mark_target_write_cooldown(u_key, tgt_id, 600)
+                            b1_perm_skip = True
+                            break
+                        except Exception as e:
+                            classify_and_record_account_error(_resolve_client_uid(u_client), e, detail=target_title)
+                            err_s = str(e).lower()
+                            if "protected chat" in err_s or "forwards" in err_s or "chat_forwards_restricted" in err_s:
+                                restricted_source_chats.add(src_canon)
+                                logger.info("Protected chat cached -> turbo transfer")
+                                break
+                            elif "file reference" in err_s and _b2_try == 0:
+                                fresh_b2 = await _refresh_message_if_expired(source_client, source_chat_id, message)
+                                if fresh_b2 and getattr(fresh_b2, "media", None):
+                                    cur_b2_media = fresh_b2.media
+                                    continue
+                                break
+                            elif "peer" in err_s or "write" in err_s or "admin" in err_s or "banned from sending" in err_s:
+                                mark_target_write_cooldown(u_key, tgt_id, 600)
+                                b1_perm_skip = True
+                                break
+                            else:
+                                logger.warning(f"Direct forward error on {u_key}: {e}")
+                                break
+                    if b1_perm_skip:
+                        continue
 
-            # Fallback path C: Turbo 512KB download/upload preserving native video frame
-            if not profile.get("allow_download_reupload", True) and payload is None:
+            # Fallback path C: Turbo 512KB download/upload preserving native video frame (guarded by Render 5GB budget)
+            if payload is None and not check_and_enforce_bandwidth_limit(profile, prof_key):
                 logger.info(f"⚡ [Download-Reupload OFF] Skipping protected download-upload for [{target_title}]")
                 return None
 
@@ -2889,12 +3068,15 @@ async def distribute_video(
                         reusable_cloud_media = sent_msg.media
                         reusable_cloud_client = u_client
                     return target_title
-            except (ChatWriteForbiddenError, ChannelPrivateError, PeerIdInvalidError) as perm_err:
-                logger.warning(f"{u_key} cannot write to {target_title} ({type(perm_err).__name__}), trying next client...")
+            except (ChatWriteForbiddenError, ChannelPrivateError, PeerIdInvalidError, tl_errors.UserBannedInChannelError) as perm_err:
+                mark_target_write_cooldown(u_key, tgt_id, 600)
+                logger.warning(f"{u_key} cannot write to {target_title} ({type(perm_err).__name__}), cooling down target...")
                 if profile.get("auto_remove_banned", True) and u_client is user_clients.get(profile.get("active_account_id")) and is_banned_or_dead_error(perm_err, for_target=True):
                     await probe_and_cleanup_if_banned(u_client, tgt_id, acc_id=profile.get("active_account_id"), prof_key=prof_key)
                 continue
             except Exception as up_err:
+                if "banned from sending" in str(up_err).lower() or "write" in str(up_err).lower():
+                    mark_target_write_cooldown(u_key, tgt_id, 600)
                 classify_and_record_account_error(_resolve_client_uid(u_client), up_err, detail=target_title)
                 if profile.get("auto_remove_banned", True) and u_client is user_clients.get(profile.get("active_account_id")) and is_banned_or_dead_error(up_err, for_target=True):
                     await probe_and_cleanup_if_banned(u_client, tgt_id, acc_id=profile.get("active_account_id"), prof_key=prof_key)
@@ -2930,11 +3112,32 @@ async def distribute_video(
             notify_id = profile.get("notify_chat_id")
             if notify_id:
                 tgt_str = ", ".join(h(t) for t in successful_targets)
+                src_addr = ""
+                try:
+                    cached_ent = entity_caches.get((f"u_{acc_id}", source_chat_id)) or entity_caches.get((f"u_{acc_id}", src_canon))
+                    if cached_ent is not None:
+                        src_addr = format_chat_address(cached_ent, source_chat_id, profile=profile)
+                    else:
+                        uname_fallback = ""
+                        if acc_id:
+                            for d_it in dialog_caches.get(acc_id, {}).get("list", []):
+                                if to_canonical_id(d_it.get("id", 0)) == src_canon and d_it.get("username"):
+                                    uname_fallback = str(d_it["username"])
+                                    break
+                        src_addr = (
+                            f"https://t.me/{uname_fallback} (@{uname_fallback})"
+                            if uname_fallback
+                            else format_chat_address(None, source_chat_id, profile=profile)
+                        )
+                except Exception:
+                    src_addr = ""
+                addr_line = f"🔗 <b>অ্যাড্রেস:</b> <code>{h(src_addr)}</code>\n" if src_addr else ""
                 try:
                     await bot_client.send_message(
                         notify_id,
                         f"🎬 <b>নতুন ভিডিও সফলভাবে ফরোয়ার্ড হয়েছে!</b>\n\n"
                         f"📥 <b>সোর্স:</b> {h(source_title)}\n"
+                        f"{addr_line}"
                         f"📤 <b>টার্গেটসমূহ ({len(successful_targets)}টি):</b> {tgt_str}\n"
                         f"📁 <b>সাইজ:</b> {h(format_size(file_size))}\n"
                         f"📊 <b>সর্বমোট ফরোয়ার্ড:</b> <code>{profile.get('forwarded_count', 0)}</code> টি"
@@ -3641,7 +3844,9 @@ async def _batch_forward_unrestricted(
 
     # Adaptive spacing prevents triggering Telegram's 1-hour 3300s ban after 2,000 videos
     if user_ok_targets > 0:
-        pace_delay = account_pace_delay.get(acc_id, 1.4) if acc_id else 1.0
+        spd_mode = profile.get("sync_speed_mode", "balanced")
+        spd_default = {"safe": 2.4, "balanced": 1.4, "turbo": 0.8}.get(spd_mode, 1.4)
+        pace_delay = max(account_pace_delay.get(acc_id, spd_default), spd_default if spd_mode == "safe" else 0.6) if acc_id else spd_default
         await asyncio.sleep(pace_delay)
 
     succeeded_msgs = [m for m in batch if m.id not in fallback_msgs_by_id]
@@ -3782,7 +3987,9 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
 
     async def maybe_cooldown_pause(current_title: str):
         nonlocal last_cooldown_at
-        if copied - last_cooldown_at >= 400 and not sync_state["should_stop"]:
+        spd_mode = profile.get("sync_speed_mode", "balanced")
+        cooldown_every = {"safe": 250, "balanced": 400, "turbo": 600}.get(spd_mode, 400)
+        if copied - last_cooldown_at >= cooldown_every and not sync_state["should_stop"]:
             last_cooldown_at = copied
             await maybe_update_progress(current_title, "রেট-সেফ বিরতি (১০ সে.)", force=True)
             for _ in range(5):
@@ -3916,7 +4123,8 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
                             else:
                                 batch.append(msg)
 
-                            max_batch = min(BULK_BATCH_SIZE, limit_count - copied) if limit_count else BULK_BATCH_SIZE
+                            spd_batch_sz = {"safe": 10, "balanced": BULK_BATCH_SIZE, "turbo": 20}.get(profile.get("sync_speed_mode", "balanced"), BULK_BATCH_SIZE)
+                            max_batch = min(spd_batch_sz, limit_count - copied) if limit_count else spd_batch_sz
                             if len(batch) >= max(1, max_batch):
                                 ok_n, rej = await _batch_forward_unrestricted(
                                     src_client, s_entity, sid, src_canon, s_title, batch, profile, prof_key, target_ids,
@@ -3957,8 +4165,8 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
                         continue
 
                     # Stage B (Restricted/Protected or fallback items): 2x Prefetch + 2x Upload Workers
-                    if not profile.get("allow_download_reupload", True):
-                        logger.info(f"⚡ [{prof_key}] Protected Download-Reupload OFF -> skipping Stage B on [{s_title}] (0 Render bandwidth used)")
+                    if not check_and_enforce_bandwidth_limit(profile, prof_key):
+                        logger.info(f"⚡ [{prof_key}] Protected Download-Reupload OFF/Guarded -> skipping Stage B on [{s_title}] (0 Render bandwidth used)")
                         skipped_protected += len(fallback_seed_msgs)
                         continue
                     if sync_state["should_stop"] or (limit_count and copied >= limit_count):
@@ -3996,6 +4204,8 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
                             if drain_remaining_iter:
                                 async for msg in msg_iter:
                                     if sync_state["should_stop"] or (limit_count and (copied + enqueued) >= limit_count):
+                                        break
+                                    if not check_and_enforce_bandwidth_limit(profile, prof_key):
                                         break
                                     scanned += 1
                                     sync_state["scanned"] = scanned
@@ -4445,12 +4655,13 @@ async def count_real_videos_in_chat(uc: TelegramClient, ent, min_videos: int = H
 
     extra_vids = 0
     seen_prev_passes: set[int] = set()
+    scan_cap = max(400, min_videos + 50)
     for flt, tot in ((types.InputMessagesFilterDocument, doc_tot), (types.InputMessagesFilterGif, gif_tot)):
         if tot <= 0:
             continue
         cur_pass_ids: set[int] = set()
         try:
-            async for em in uc.iter_messages(ent, limit=min(tot, 400), filter=flt):
+            async for em in uc.iter_messages(ent, limit=min(tot, scan_cap), filter=flt):
                 mid = getattr(em, "id", None)
                 if mid is not None:
                     if mid in seen_prev_passes:
@@ -5637,7 +5848,10 @@ def get_filter_summary_badge(profile: dict, short: bool = False) -> str:
     if profile.get("skip_link_videos", False):
         tags.append("🔗 লিংক-ব্লক")
     if blk_kw:
-        tags.append(f"🚫 {len(blk_kw)} শব্দ")
+        tags.append(f"🚫 {len(blk_kw)} ব্লক")
+    req_kw = profile.get("required_keywords") or []
+    if profile.get("require_keywords_enabled", False) and req_kw:
+        tags.append(f"🎯 {len(req_kw)} খুঁজুন")
     if not tags:
         return "" if short else "সব ভিডিও (কোনো বাধা নেই)"
     return tags[0] if short else " | ".join(tags)
@@ -5749,6 +5963,8 @@ def build_filter_menu_text_and_buttons(prof_key: str) -> tuple[str, list]:
     min_q = int(p.get("min_video_quality", 0) or 0)
     skip_lnk = bool(p.get("skip_link_videos", False))
     blk_kw = p.get("blocked_keywords") or []
+    req_on = bool(p.get("require_keywords_enabled", False))
+    req_kw = p.get("required_keywords") or []
     m_flt = "শুধুমাত্র ভিডিও" if p.get("media_filter", "video_only") == "video_only" else "সব মিডিয়া (ভিডিও + ফটো)"
 
     min_d_st = f"🟢 {format_filter_duration_label(min_d)} বা বেশি" if min_d > 0 else "⚪ বন্ধ (সব ডিউরেশন)"
@@ -5759,6 +5975,12 @@ def build_filter_menu_text_and_buttons(prof_key: str) -> tuple[str, list]:
     lnk_st = "🟢 চালু (লিংক থাকলে স্কিপ)" if skip_lnk else "🔴 বন্ধ"
     kw_disp = ", ".join(str(k) for k in blk_kw[:4]) + (f" (+{len(blk_kw)-4})" if len(blk_kw) > 4 else "")
     kw_st = f"🟢 {len(blk_kw)}টি শব্দ ({kw_disp})" if blk_kw else "⚪ বন্ধ"
+    req_disp = ", ".join(str(k) for k in req_kw[:4]) + (f" (+{len(req_kw)-4})" if len(req_kw) > 4 else "")
+    req_st = (
+        f"🟢 অ্যাক্টিভ ({req_disp})"
+        if (req_on and req_kw)
+        else ("🟢 অ্যাক্টিভ (কীওয়ার্ড দিন)" if req_on else (f"⚪ বন্ধ (সেট: {req_disp})" if req_kw else "⚪ বন্ধ"))
+    )
 
     text = (
         f"🎛️ <b>স্মার্ট ভিডিও ফিল্টার ও গ্রুপ ক্লিনআপ</b>\n\n"
@@ -5769,9 +5991,10 @@ def build_filter_menu_text_and_buttons(prof_key: str) -> tuple[str, list]:
         f"📏 <b>ভিডিও সাইজ রেঞ্জ:</b> মিনিমাম {min_sz_st} | সর্বোচ্চ {max_sz_st}\n"
         f"📺 <b>ভিডিও কোয়ালিটি:</b> {q_st}\n"
         f"🔗 <b>লিংক-ক্যাপশন স্কিপ:</b> {lnk_st}\n"
+        f"🎯 <b>অ্যাক্টিভ কীওয়ার্ড সার্চ ও ফিল্টার:</b> {h(req_st)}\n"
         f"🚫 <b>ব্লকড কীওয়ার্ড:</b> {h(kw_st)}\n"
         f"🎥 <b>মিডিয়া মোড:</b> {m_flt}\n\n"
-        f"👇 <b>প্রিসেট বেছে নিন অথবা নিজের মতো কাস্টম সময়/কীওয়ার্ড সেট করুন:</b>"
+        f"👇 <b>প্রিসেট বেছে নিন অথবা গ্রুপ ক্লিনআপ / কীওয়ার্ড সার্চ চালু করুন:</b>"
     )
 
     def _d_btn(label: str, sec: int):
@@ -5810,8 +6033,20 @@ def build_filter_menu_text_and_buttons(prof_key: str) -> tuple[str, list]:
             Button.inline("🔗 লিংক-ক্যাপশন স্কিপ: চালু" if skip_lnk else "🔗 লিংক-ক্যাপশন স্কিপ: বন্ধ", f"f_slnk:{prof_key}".encode()),
             Button.inline("🎥 শুধু ভিডিও" if p.get("media_filter") != "video_only" else "📁 সব মিডিয়া", f"f_flt:{prof_key}".encode()),
         ],
-        [Button.inline(f"🚫 কীওয়ার্ড ব্লক ({len(blk_kw)}টি)" if blk_kw else "🚫 কীওয়ার্ড ব্লক সেট করুন", f"f_c_kw:{prof_key}".encode())],
-        [Button.inline("🗑️ <৫০ ভিডিও গ্রুপ ডিলিট (১ ক্লিক)", f"clean_lt:{prof_key}:50".encode())],
+        [
+            Button.inline(f"🎯 অ্যাক্টিভ কীওয়ার্ড ({'🟢' if req_on else '⚪'})", f"kw_menu:{prof_key}".encode()),
+            Button.inline(f"🚫 কীওয়ার্ড ব্লক ({len(blk_kw)}টি)" if blk_kw else "🚫 কীওয়ার্ড ব্লক", f"f_c_kw:{prof_key}".encode()),
+        ],
+        [
+            Button.inline("🗑️ <৫০ ভিডিও", f"clean_lt:{prof_key}:50".encode()),
+            Button.inline("🗑️ <১০০ ভিডিও", f"clean_lt:{prof_key}:100".encode()),
+            Button.inline("🗑️ <১৫০ ভিডিও", f"clean_lt:{prof_key}:150".encode()),
+        ],
+        [
+            Button.inline("🗑️ <২০০ ভিডিও", f"clean_lt:{prof_key}:200".encode()),
+            Button.inline("🗑️ <২৫০ ভিডিও", f"clean_lt:{prof_key}:250".encode()),
+            Button.inline("🗑️ <৩৫০ ভিডিও", f"clean_lt:{prof_key}:350".encode()),
+        ],
         [
             Button.inline("🗑️ <১০ ভিডিও গ্রুপ", f"clean_lt:{prof_key}:10".encode()),
             Button.inline("🗑️ ০-ভিডিও গ্রুপ ছাড়ুন", f"leave_zero:{prof_key}".encode()),
@@ -5826,7 +6061,14 @@ def build_filter_menu_text_and_buttons(prof_key: str) -> tuple[str, list]:
 
 def get_settings_text(prof_key: str) -> str:
     p = get_profile(prof_key)
-    c_mode = "আসল ক্যাপশন" if p.get("caption_mode") == "original" else "ক্লিন (মুছে ফেলা)"
+    cm = p.get("caption_mode", "original")
+    wm = str(p.get("caption_watermark", "") or "").strip()
+    if cm == "original":
+        c_mode = "আসল ক্যাপশন"
+    elif cm == "append":
+        c_mode = f"আসল ক্যাপশন + ট্যাগ ({wm or 'সেট করা নেই'})"
+    else:
+        c_mode = "ক্লিন (মুছে ফেলা)"
     m_flt = "শুধুমাত্র ভিডিও" if p.get("media_filter") == "video_only" else "সব মিডিয়া (ভিডিও + ফটো)"
     auto_st = "🟢 চালু" if p.get("auto_forward_enabled", True) else "🔴 বন্ধ"
     dlr_on = p.get("allow_download_reupload", True)
@@ -5834,6 +6076,10 @@ def get_settings_text(prof_key: str) -> str:
     max_mb = int(p.get("max_video_mb", 0) or 0)
     mxs_st = f"{max_mb} MB" if max_mb > 0 else "সীমাহীন"
     bw_used = format_size(int(p.get("reupload_bytes", 0) or 0))
+    bw_cap_mb = int(p.get("bandwidth_limit_mb", 3500) or 0)
+    bw_cap_st = f"{bw_cap_mb} MB (~{bw_cap_mb/1024:.1f} GB)" if bw_cap_mb > 0 else "সীমাহীন (সতর্কতা বন্ধ)"
+    spd_mode = p.get("sync_speed_mode", "balanced")
+    spd_st = {"safe": "🐢 অতি নিরাপদ", "balanced": "⚡ ব্যালান্সড", "turbo": "🚀 টার্বো ফাস্ট"}.get(spd_mode, "⚡ ব্যালান্সড")
     aj_st = "🟢 চালু" if p.get("auto_join_links", True) else "🔴 বন্ধ"
     arb_st = "🟢 চালু" if p.get("auto_remove_banned", True) else "🔴 বন্ধ"
     amj_st = "🟢 চালু" if p.get("auto_mute_joined", True) else "🔴 বন্ধ"
@@ -5845,16 +6091,16 @@ def get_settings_text(prof_key: str) -> str:
         f"🛡️ <b>ডুপ্লিকেট ফিল্টার:</b> {dup_st}\n"
         f"⚡ <b>লাইভ অটো-ফরোয়ার্ড:</b> {auto_st}\n"
         f"📥 <b>ডাউনলোড-আপলোড (প্রোটেক্টেড ভিডিও):</b> {dlr_st}\n"
+        f"🔋 <b>Render ব্যান্ডউইথ গার্ড:</b> <code>{bw_used}</code> / <code>{h(bw_cap_st)}</code>\n"
+        f"⏱️ <b>সিঙ্ক স্পিড প্রোফাইল:</b> {spd_st}\n"
         f"📏 <b>সর্বোচ্চ ভিডিও সাইজ লিমিট:</b> {mxs_st}\n"
-        f"📶 <b>ডাউনলোড-আপলোড ব্যান্ডউইথ খরচ:</b> <code>{bw_used}</code>\n"
         f"🔗 <b>সোর্স লিংক অটো-জয়েন (>৫০ ভিডিও):</b> {aj_st}\n"
         f"🚫 <b>ব্যানড গ্রুপ অটো-ডিলিট:</b> {arb_st}\n"
         f"🔕 <b>নতুন জয়েন অটো-মিউট:</b> {amj_st}\n"
-        f"📝 <b>ক্যাপশন মোড:</b> {c_mode}\n"
+        f"📝 <b>ক্যাপশন মোড:</b> {h(c_mode)}\n"
         f"🎥 <b>মিডিয়া ফিল্টার:</b> {m_flt}\n"
         f"🔔 <b>লাইভ নোটিফিকেশন:</b> {ntf_st}\n\n"
-        f"💡 <i>যেসব গ্রুপে ডিরেক্ট অটো-ফরোয়ার্ড হয় সেগুলো কোনো ডাটা ছাড়াই চলতে থাকবে। "
-        f"শুধু ডাউনলোড-আপলোড বন্ধ রাখলে রেন্ডারের ব্যান্ডউইথ বাঁচবে।</i>"
+        f"💡 <i>Render ফ্রি অ্যাকাউন্টের ৫ GB লিমিট বাঁচাতে ব্যান্ডউইথ গার্ড লিমিটে পৌঁছালেই ডাউনলোড-আপলোড অটো বন্ধ হয়ে যাবে (ডিরেক্ট ফরোয়ার্ড ০ ডাটায় চালু থাকবে)।</i>"
     )
 
 def get_settings_buttons(prof_key: str):
@@ -5862,15 +6108,32 @@ def get_settings_buttons(prof_key: str):
     dlr_on = p.get("allow_download_reupload", True)
     max_mb = int(p.get("max_video_mb", 0) or 0)
     sz_lbl = f"{max_mb} MB" if max_mb > 0 else "সীমাহীন"
+    bw_cap_mb = int(p.get("bandwidth_limit_mb", 3500) or 0)
+    bwl_lbl = f"{bw_cap_mb} MB" if bw_cap_mb > 0 else "সীমাহীন"
+    spd_mode = p.get("sync_speed_mode", "balanced")
+    spd_lbl = {"safe": "🐢 নিরাপদ", "balanced": "⚡ ব্যালান্সড", "turbo": "🚀 টার্বো"}.get(spd_mode, "⚡ ব্যালান্সড")
+    cm = p.get("caption_mode", "original")
+    cap_btn_lbl = (
+        "🧹 ক্লিন মোড (ক্যাপশন মুছুন)"
+        if cm == "original"
+        else ("🏷️ ক্যাপশন+ট্যাগ → ক্লিন" if cm == "append" else "📄 আসল ক্যাপশন রাখুন")
+    )
     return [
         [Button.inline("🔴 ডুপ্লিকেট ফিল্টার বন্ধ করুন" if p.get("duplicate_protection", True) else "🟢 ডুপ্লিকেট ফিল্টার চালু করুন", f"tog:{prof_key}:dup".encode())],
         [Button.inline("🔴 অটো-ফরোয়ার্ড বন্ধ করুন" if p.get("auto_forward_enabled", True) else "🟢 অটো-ফরোয়ার্ড চালু করুন", f"tog:{prof_key}:auto".encode())],
         [Button.inline("🔴 ডাউনলোড-আপলোড বন্ধ করুন" if dlr_on else "🟢 ডাউনলোড-আপলোড চালু করুন", f"tog:{prof_key}:dlr".encode())],
+        [
+            Button.inline(f"🛡️ ব্যান্ডউইথ গার্ড: {bwl_lbl}", f"tog:{prof_key}:bwl".encode()),
+            Button.inline(f"⏱️ স্পিড: {spd_lbl}", f"tog:{prof_key}:spd".encode()),
+        ],
         [Button.inline(f"📏 সর্বোচ্চ ভিডিও সাইজ: {sz_lbl}", f"tog:{prof_key}:mxs".encode())],
         [Button.inline("🔴 সোর্স অটো-জয়েন বন্ধ করুন" if p.get("auto_join_links", True) else "🟢 সোর্স অটো-জয়েন চালু করুন", f"tog:{prof_key}:ajl".encode())],
         [Button.inline("🔴 ব্যানড অটো-ডিলিট বন্ধ" if p.get("auto_remove_banned", True) else "🟢 ব্যানড অটো-ডিলিট চালু", f"tog:{prof_key}:arb".encode())],
         [Button.inline("🔴 জয়েন অটো-মিউট বন্ধ" if p.get("auto_mute_joined", True) else "🟢 জয়েন অটো-মিউট চালু", f"tog:{prof_key}:amj".encode())],
-        [Button.inline("🧹 ক্লিন মোড (ক্যাপশন মুছুন)" if p.get("caption_mode") == "original" else "📄 আসল ক্যাপশন রাখুন", f"tog:{prof_key}:cap".encode())],
+        [
+            Button.inline(cap_btn_lbl, f"tog:{prof_key}:cap".encode()),
+            Button.inline("🏷️ কাস্টম ট্যাগ", f"s_wm:{prof_key}".encode()),
+        ],
         [Button.inline("📁 সব মিডিয়া (ভিডিও+ফটো)" if p.get("media_filter") == "video_only" else "🎥 শুধুমাত্র ভিডিও", f"tog:{prof_key}:flt".encode())],
         [Button.inline("🔕 নোটিফিকেশন বন্ধ করুন" if p.get("notify_on_forward", True) else "🔔 নোটিফিকেশন চালু করুন", f"tog:{prof_key}:ntf".encode())],
         [Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
@@ -6438,6 +6701,321 @@ async def run_source_video_audit_task(prof_key: str, acc_id: int | None, reply_c
         )
     finally:
         active_bulk_tools.pop(prof_key, None)
+
+# ==================== ACTIVE KEYWORD SEARCH & FORWARDER ====================
+
+def get_active_kw_search(prof_key: str) -> dict:
+    prof_key = str(prof_key)
+    if prof_key not in active_kw_searches:
+        active_kw_searches[prof_key] = {"running": False, "should_stop": False, "task": None}
+    return active_kw_searches[prof_key]
+
+def trigger_kw_search_stop(prof_key: str) -> bool:
+    st = get_active_kw_search(prof_key)
+    if not st.get("running"):
+        return False
+    st["should_stop"] = True
+    t = st.get("task")
+    if t and not t.done():
+        t.cancel()
+    return True
+
+def build_kw_menu_text_and_buttons(prof_key: str) -> tuple[str, list]:
+    p = get_profile(prof_key)
+    req_on = bool(p.get("require_keywords_enabled", False))
+    kws = p.get("required_keywords") or []
+    st_badge = "🟢 সক্রিয় (অ্যাক্টিভ)" if req_on else "⚪ বন্ধ (নিষ্ক্রিয়)"
+    kw_list_txt = ", ".join(str(k) for k in kws) if kws else "কোনো কীওয়ার্ড সেট করা নেই"
+
+    text = (
+        f"🎯 <b>অ্যাক্টিভ কীওয়ার্ড সার্চ ও অটো-ফরোয়ার্ড</b>\n\n"
+        f"👤 <b>অ্যাকাউন্ট:</b> {get_account_badge(p)}\n"
+        f"🔘 <b>স্ট্যাটাস:</b> {st_badge}\n"
+        f"🔑 <b>সেট করা কীওয়ার্ড:</b> <code>{h(kw_list_txt)}</code>\n\n"
+        f"💡 <b>কীভাবে কাজ করে:</b>\n"
+        f"১. প্রথমে <b>অ্যাক্টিভ করুন</b> বাটনে চাপ দিয়ে চালু করুন।\n"
+        f"২. তারপর আপনার পছন্দের <b>কীওয়ার্ড</b> লিখে পাঠান (একাধিক চাইলে কমা দিন)।\n"
+        f"৩. বট অটোমেটিক আপনার সব গ্রুপে খুঁজবে ওই কীওয়ার্ডটি <b>কোন কোন গ্রুপে</b> আছে, সেখানকার ভিডিওগুলো <b>টার্গেট গ্রুপে ফরোয়ার্ড</b> করবে এবং প্রতিটি গ্রুপের <b>নাম ও অ্যাড্রেস</b> লিস্ট আকারে দেবে!"
+    )
+
+    btns = [
+        [Button.inline("🔴 কীওয়ার্ড ফিল্টার বন্ধ করুন" if req_on else "🟢 প্রথমে অ্যাক্টিভ করুন (চালু)", f"kw_tog:{prof_key}".encode())],
+        [Button.inline("✍️ কীওয়ার্ড লিখুন / বদলান", f"kw_set:{prof_key}".encode())],
+    ]
+    if kws:
+        btns.append([Button.inline("🚀 এখনই সব গ্রুপে খুঁজুন ও ফরোয়ার্ড করুন", f"kw_scan:{prof_key}".encode())])
+        btns.append([Button.inline("🗑️ কীওয়ার্ড মুছে ফেলুন", f"kw_clr:{prof_key}".encode())])
+    btns.append([
+        Button.inline("🎛️ ফিল্টার মেনু", f"flt:{prof_key}".encode()),
+        Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode()),
+    ])
+    return text, btns
+
+async def search_and_forward_by_keywords(
+    prof_key: str,
+    acc_id: int | None,
+    uc: TelegramClient,
+    keywords: list[str],
+    progress_cb=None,
+    should_stop_fn=None,
+) -> dict:
+    """Scans all joined non-target chats for keywords, forwards matching videos, and records each group's name & address."""
+    profile = get_profile(prof_key)
+    kws = [str(k).strip() for k in keywords if str(k).strip()]
+    if not kws:
+        return {"scanned": 0, "matched_groups": [], "total_found": 0, "total_forwarded": 0, "no_targets": False}
+
+    tgt_ids = list(profile.get("target_ids", []))
+    tgt_canons = {to_canonical_id(t) for t in tgt_ids}
+    no_targets = (len(tgt_ids) == 0)
+
+    items, _ = await scan_account_dialogs(acc_id, force_refresh=False)
+    candidates = list(items)
+    seen_c = {to_canonical_id(it.get("id")) for it in candidates if it.get("id")}
+    for sid in list(profile.get("source_ids", [])):
+        if sid and to_canonical_id(sid) not in seen_c:
+            seen_c.add(to_canonical_id(sid))
+            candidates.append({"id": sid, "title": profile.get("source_titles", {}).get(str(sid), str(sid)), "source": "source"})
+
+    # Keep temporary filter dict without gating by require_keywords_enabled during explicit per-chat query
+    eval_profile = dict(profile)
+    eval_profile["require_keywords_enabled"] = False
+    dup_on = profile.get("duplicate_protection", True)
+    seen_set = set(profile.get("seen_fingerprints", [])) if dup_on else set()
+
+    scanned = 0
+    total_found = 0
+    total_forwarded = 0
+    matched_groups: list[dict] = []
+
+    for item in candidates:
+        if should_stop_fn and should_stop_fn():
+            break
+        cid = item.get("id")
+        if not cid:
+            continue
+        canon = to_canonical_id(cid)
+        if canon in tgt_canons:
+            continue
+
+        ent = await get_entity_safe(uc, cid, f"u_{acc_id}")
+        if ent is None or isinstance(ent, types.User) or is_banned_entity(ent):
+            continue
+
+        scanned += 1
+        pid = normalize_peer_id(ent, fallback_id=cid)
+        title = getattr(ent, "title", None) or item.get("title") or str(pid)
+        addr = format_chat_address(ent, pid, profile=profile)
+        is_restricted = bool(getattr(ent, "noforwards", False)) or (canon in restricted_source_chats)
+
+        msg_by_id: dict[int, object] = {}
+        matched_kws_here: list[str] = []
+
+        # 1. Check if group title itself matches any keyword -> inspect recent videos
+        title_hit = message_matches_any_keyword(None, kws, extra_text=title)
+        if title_hit:
+            matched_kws_here.append(title_hit)
+            try:
+                async for gm in uc.iter_messages(ent, limit=40):
+                    if should_stop_fn and should_stop_fn():
+                        break
+                    if gm and is_eligible_media(gm, eval_profile):
+                        msg_by_id[gm.id] = gm
+            except FloodWaitError as fl:
+                record_account_rate_limit(acc_id, "kw_search", fl.seconds, "কীওয়ার্ড সার্চ", "সার্চ রেট লিমিট", detail=title)
+                break
+            except Exception:
+                pass
+
+        # 2. Search messages server-side for each keyword
+        for kw in kws:
+            if should_stop_fn and should_stop_fn():
+                break
+            try:
+                async for km in uc.iter_messages(ent, search=kw, limit=60):
+                    if should_stop_fn and should_stop_fn():
+                        break
+                    if not km:
+                        continue
+                    if is_eligible_media(km, eval_profile):
+                        msg_by_id[km.id] = km
+                        if kw not in matched_kws_here:
+                            matched_kws_here.append(kw)
+                    elif title_hit and is_video_message(km):
+                        # Fallback if caption-only search returned nearby post
+                        pass
+            except FloodWaitError as fl:
+                record_account_rate_limit(acc_id, "kw_search", fl.seconds, "কীওয়ার্ড সার্চ", "সার্চ রেট লিমিট", detail=title)
+                break
+            except Exception:
+                pass
+
+        found_msgs = sorted(msg_by_id.values(), key=lambda x: getattr(x, "id", 0))
+        if not found_msgs and not title_hit:
+            if progress_cb and scanned % 5 == 0:
+                await progress_cb(scanned, len(matched_groups), total_forwarded)
+            continue
+
+        total_found += len(found_msgs)
+        fwd_here = 0
+
+        if found_msgs and not no_targets:
+            # Deduplicate against seen_fingerprints
+            to_send = []
+            for m in found_msgs:
+                fp = get_media_fingerprint(m)
+                if dup_on and fp:
+                    if fp in seen_set:
+                        continue
+                    seen_set.add(fp)
+                to_send.append(m)
+
+            if to_send:
+                if not is_restricted:
+                    for idx_b in range(0, len(to_send), BULK_BATCH_SIZE):
+                        if should_stop_fn and should_stop_fn():
+                            break
+                        chunk = to_send[idx_b : idx_b + BULK_BATCH_SIZE]
+                        ok_n, rej = await _batch_forward_unrestricted(
+                            uc, ent, pid, canon, title, chunk, profile, prof_key, tgt_ids,
+                            should_stop_fn=should_stop_fn,
+                        )
+                        fwd_here += ok_n
+                        for rm in rej:
+                            if should_stop_fn and should_stop_fn():
+                                break
+                            res_r = await distribute_video(uc, rm, pid, title, prof_key, send_notification=False, defer_save=True)
+                            if res_r:
+                                fwd_here += 1
+                else:
+                    for rm in to_send:
+                        if should_stop_fn and should_stop_fn():
+                            break
+                        res_r = await distribute_video(uc, rm, pid, title, prof_key, send_notification=False, defer_save=True)
+                        if res_r:
+                            fwd_here += 1
+
+        total_forwarded += fwd_here
+        matched_groups.append({
+            "id": pid,
+            "canon": canon,
+            "title": title,
+            "address": addr,
+            "matched_videos": len(found_msgs),
+            "forwarded": fwd_here,
+            "matched_kws": matched_kws_here or [kws[0]],
+        })
+        if progress_cb:
+            await progress_cb(scanned, len(matched_groups), total_forwarded)
+        await asyncio.sleep(0.15)
+
+    if total_forwarded > 0:
+        save_state()
+    last_kw_matched_groups[prof_key] = matched_groups
+    return {
+        "scanned": scanned,
+        "matched_groups": matched_groups,
+        "total_found": total_found,
+        "total_forwarded": total_forwarded,
+        "no_targets": no_targets,
+    }
+
+async def run_keyword_search_and_forward_task(
+    prof_key: str, acc_id: int | None, keywords: list[str], reply_chat_id: int, status_msg_id: int
+):
+    kw_st = get_active_kw_search(prof_key)
+    kw_st["running"] = True
+    kw_st["should_stop"] = False
+    kw_st["task"] = asyncio.current_task()
+    uc = user_clients.get(acc_id) if acc_id else None
+    kw_disp = ", ".join(keywords)
+    try:
+        if uc is None:
+            await bot_client.edit_message(
+                reply_chat_id, status_msg_id,
+                "⚠️ সব গ্রুপে কীওয়ার্ড খুঁজে ফরোয়ার্ড করতে আপনার টেলিগ্রাম অ্যাকাউন্ট কানেক্ট থাকতে হবে।",
+                buttons=[[Button.inline("📲 অ্যাকাউন্ট কানেক্ট করুন", f"login:{prof_key}".encode())], [Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
+            )
+            return
+
+        last_upd = 0.0
+        async def _prog(sc, grp_n, fwd_n):
+            nonlocal last_upd
+            if time.monotonic() - last_upd < 3.0:
+                return
+            last_upd = time.monotonic()
+            try:
+                await bot_client.edit_message(
+                    reply_chat_id, status_msg_id,
+                    f"🎯 <b>কীওয়ার্ড সার্চ ও ফরোয়ার্ড চলছে...</b>\n\n"
+                    f"🔑 <b>কীওয়ার্ড:</b> <code>{h(kw_disp)}</code>\n"
+                    f"🔎 <b>গ্রুপ স্ক্যান:</b> <code>{sc}</code> টি | 📂 <b>ম্যাচ গ্রুপ:</b> <code>{grp_n}</code> টি\n"
+                    f"🎬 <b>ফরোয়ার্ড হয়েছে:</b> <code>{fwd_n}</code> টি",
+                    buttons=[[Button.inline("🛑 থামান", f"kw_stp:{prof_key}".encode())]],
+                )
+            except Exception:
+                pass
+
+        res = await search_and_forward_by_keywords(
+            prof_key, acc_id, uc, keywords, progress_cb=_prog, should_stop_fn=lambda: bool(kw_st["should_stop"])
+        )
+        m_groups = res["matched_groups"]
+        hdr = (
+            f"🛑 <b>কীওয়ার্ড সার্চ বন্ধ করা হয়েছে (আংশিক রিপোর্ট)</b>\n\n"
+            if kw_st["should_stop"]
+            else f"✅ <b>কীওয়ার্ড সার্চ ও ফরোয়ার্ড সম্পন্ন!</b>\n\n"
+        )
+        summary = (
+            f"{hdr}"
+            f"🔑 <b>কীওয়ার্ড:</b> <code>{h(kw_disp)}</code>\n"
+            f"🔎 <b>মোট গ্রুপ চেক:</b> <code>{res['scanned']}</code> টি\n"
+            f"📂 <b>কীওয়ার্ড পাওয়া গ্রুপ:</b> <code>{len(m_groups)}</code> টি\n"
+            f"🎥 <b>ম্যাচিং ভিডিও:</b> <code>{res['total_found']}</code> টি | 🚀 <b>ফরোয়ার্ড:</b> <code>{res['total_forwarded']}</code> টি"
+        )
+        if res["no_targets"] and m_groups:
+            summary += "\n⚠️ <i>টার্গেট গ্রুপ সিলেক্ট না থাকায় ফরোয়ার্ড হয়নি — নিচে ম্যাচ হওয়া গ্রুপের নাম ও অ্যাড্রেস দেওয়া হলো।</i>"
+
+        nav_btns = []
+        if m_groups:
+            nav_btns.append([Button.inline(f"📥 ম্যাচ হওয়া {len(m_groups)}টি গ্রুপ সোর্সে যুক্ত করুন", f"kw_add_src:{prof_key}".encode())])
+        nav_btns.append([
+            Button.inline("🚀 আবার খুঁজুন", f"kw_scan:{prof_key}".encode()),
+            Button.inline("🎯 কীওয়ার্ড মেনু", f"kw_menu:{prof_key}".encode()),
+        ])
+        nav_btns.append([Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())])
+
+        await bot_client.edit_message(reply_chat_id, status_msg_id, summary, buttons=nav_btns)
+
+        if not m_groups:
+            return
+
+        entry_blocks = []
+        for idx, g in enumerate(m_groups, 1):
+            kw_tag = ", ".join(g.get("matched_kws", []))
+            entry_blocks.append(
+                f"{idx}. 📂 <b>{h(g['title'])}</b>\n"
+                f"   🔗 <b>অ্যাড্রেস:</b> <code>{h(g['address'])}</code>\n"
+                f"   🎬 ভিডিও: <code>{g['matched_videos']}</code> টি | ✅ ফরোয়ার্ড: <code>{g['forwarded']}</code> টি | 🔑 <i>{h(kw_tag)}</i>"
+            )
+
+        cur_chunk = "📋 <b>ম্যাচ হওয়া গ্রুপগুলোর নাম ও অ্যাড্রেস তালিকা:</b>\n\n"
+        chunks = []
+        for blk in entry_blocks:
+            if len(cur_chunk) + len(blk) + 2 > 3750:
+                chunks.append(cur_chunk)
+                cur_chunk = ""
+            cur_chunk += blk + "\n\n"
+        if cur_chunk.strip():
+            chunks.append(cur_chunk)
+
+        for ci, ch in enumerate(chunks):
+            ch_btns = nav_btns if ci == len(chunks) - 1 else None
+            await bot_client.send_message(reply_chat_id, ch, buttons=ch_btns, link_preview=False)
+    except asyncio.CancelledError:
+        pass
+    finally:
+        kw_st["running"] = False
+        kw_st["task"] = None
 
 def get_active_group_clone(prof_key: str) -> dict:
     prof_key = str(prof_key)
@@ -7745,6 +8323,14 @@ async def bot_restore_cmd_handler(event):
         buttons=[[Button.inline("❌ বাতিল করুন", f"bkp_can:{prof_key}".encode())]],
     )
 
+@bot_client.on(events.NewMessage(pattern=r"^/(keyword|kw)(?:@[A-Za-z0-9_]+)?$"))
+async def bot_keyword_cmd_handler(event):
+    if event.out or not await is_operator_authorized(event):
+        return
+    prof_key, _ = await resolve_profile_key_from_chat(event)
+    txt, btns = build_kw_menu_text_and_buttons(prof_key)
+    await event.reply(txt, buttons=btns)
+
 @bot_client.on(events.NewMessage(pattern=r"^/audit(?:@[A-Za-z0-9_]+)?$"))
 async def bot_audit_cmd_handler(event):
     if event.out or not await is_operator_authorized(event):
@@ -8310,6 +8896,120 @@ async def bot_callback_handler(event):
         )
         return
 
+    if cmd == "kw_menu":
+        _clear_pending_prompts(cb_uid)
+        await event.answer()
+        txt, btns = build_kw_menu_text_and_buttons(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "kw_tog":
+        new_on = not profile.get("require_keywords_enabled", False)
+        profile["require_keywords_enabled"] = new_on
+        save_state()
+        kws = profile.get("required_keywords") or []
+        if new_on and not kws:
+            _clear_pending_prompts(cb_uid, keep="filter")
+            pending_filter_inputs[cb_uid] = {
+                "prof_key": prof_key,
+                "mode": "req_kw",
+                "field": "required_keywords",
+                "created_at": time.monotonic(),
+            }
+            await event.answer("🟢 কীওয়ার্ড অ্যাক্টিভ হয়েছে! এখন কীওয়ার্ড পাঠান।")
+            await safe_edit_message(
+                event,
+                "🎯 <b>কীওয়ার্ড অ্যাক্টিভ হয়েছে! এখন কীওয়ার্ড লিখে পাঠান:</b>\n\n"
+                "✍️ কমা (<code>,</code>) দিয়ে এক বা একাধিক কীওয়ার্ড লিখে পাঠান (যেমন: <code>bangla, comedy, viral</code>)।\n"
+                "পাঠানোর সাথে সাথেই বট অটোমেটিক সব গ্রুপে খুঁজে ভিডিও ফরোয়ার্ড করবে এবং গ্রুপের নাম ও অ্যাড্রেস দিবে!",
+                buttons=[[Button.inline("❌ বাতিল করুন", f"kw_menu:{prof_key}".encode())]],
+            )
+            return
+        await event.answer("🟢 কীওয়ার্ড সার্চ/ফিল্টার অ্যাক্টিভ হয়েছে!" if new_on else "🔴 কীওয়ার্ড ফিল্টার বন্ধ হয়েছে!")
+        txt, btns = build_kw_menu_text_and_buttons(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "kw_set":
+        _clear_pending_prompts(cb_uid, keep="filter")
+        pending_filter_inputs[cb_uid] = {
+            "prof_key": prof_key,
+            "mode": "req_kw",
+            "field": "required_keywords",
+            "created_at": time.monotonic(),
+        }
+        cur_req = ", ".join(profile.get("required_keywords") or []) or "কোনোটি সেট নেই"
+        st_note = "🟢 <b>অ্যাক্টিভ</b> (লিখলেই অটো-সার্চ ও ফরোয়ার্ড শুরু হবে)" if profile.get("require_keywords_enabled", False) else "⚪ <b>অ্যাক্টিভ নয়</b>"
+        await event.answer()
+        await safe_edit_message(
+            event,
+            f"✍️ <b>খোঁজার জন্য কীওয়ার্ড লিখে পাঠান</b>\n\n"
+            f"• <b>মোড:</b> {st_note}\n"
+            f"• <b>বর্তমান কীওয়ার্ড:</b> <code>{h(cur_req)}</code>\n\n"
+            f"এখন চ্যাটে কীওয়ার্ড লিখে পাঠান (একাধিক চাইলে কমা দিন, যেমন: <code>natok, funny</code>; মুছতে <code>0</code> পাঠান):",
+            buttons=[[Button.inline("❌ বাতিল করুন", f"kw_menu:{prof_key}".encode())]],
+        )
+        return
+
+    if cmd == "kw_clr":
+        profile["required_keywords"] = []
+        profile["require_keywords_enabled"] = False
+        save_state()
+        await event.answer("🗑️ কীওয়ার্ড মুছে ফেলা হয়েছে!")
+        txt, btns = build_kw_menu_text_and_buttons(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "kw_scan":
+        kw_st = get_active_kw_search(prof_key)
+        if kw_st.get("running"):
+            await event.answer("⚠️ ইতিমধ্যেই একটি কীওয়ার্ড সার্চ চলছে!", alert=True)
+            return
+        kws = profile.get("required_keywords") or []
+        if not kws:
+            await event.answer("⚠️ আগে অন্তত একটি কীওয়ার্ড সেট করুন!", alert=True)
+            return
+        acc_id = profile.get("active_account_id")
+        await event.answer("🎯 সব গ্রুপে কীওয়ার্ড খোঁজা শুরু হচ্ছে...")
+        status_msg = await safe_edit_message(
+            event,
+            f"🎯 <b>কীওয়ার্ড সার্চ ও ফরোয়ার্ড শুরু হচ্ছে...</b>\n🔑 কীওয়ার্ড: <code>{h(', '.join(kws))}</code>",
+            buttons=[[Button.inline("🛑 থামান", f"kw_stp:{prof_key}".encode())]],
+        )
+        msg_id = status_msg.id if status_msg else event.message_id
+        kw_st["task"] = asyncio.create_task(run_keyword_search_and_forward_task(prof_key, acc_id, kws, event.chat_id, msg_id))
+        return
+
+    if cmd == "kw_stp":
+        if trigger_kw_search_stop(prof_key):
+            await event.answer("🛑 কীওয়ার্ড সার্চ থামানো হচ্ছে...", alert=False)
+        else:
+            await event.answer("কোনো কীওয়ার্ড সার্চ চলছে না।", alert=True)
+        return
+
+    if cmd == "kw_add_src":
+        m_list = last_kw_matched_groups.get(prof_key) or []
+        if not m_list:
+            await event.answer("ℹ️ যুক্ত করার মতো সাম্প্রতিক কোনো ম্যাচ গ্রুপ নেই।", alert=True)
+            return
+        src_ids = profile.get("source_ids", [])
+        src_titles = profile.get("source_titles", {})
+        tgt_canons = {to_canonical_id(t) for t in profile.get("target_ids", [])}
+        existing_canons = {to_canonical_id(s) for s in src_ids}
+        added = 0
+        for g in m_list:
+            gc = to_canonical_id(g["id"])
+            if gc not in existing_canons and gc not in tgt_canons:
+                src_ids.append(g["id"])
+                src_titles[str(g["id"])] = g["title"]
+                existing_canons.add(gc)
+                added += 1
+        profile["source_ids"] = src_ids
+        profile["source_titles"] = src_titles
+        save_state()
+        await event.answer(f"✅ নতুন {added}টি গ্রুপ সোর্স হিসেবে যুক্ত হয়েছে!" if added else "ℹ️ সব ম্যাচ গ্রুপ ইতিমধ্যেই সোর্সে আছে।", alert=True)
+        return
+
     if cmd == "f_mdur":
         choices = [0, 300, 900, 1800, 3600]
         cur = int(profile.get("max_duration_sec", 0) or 0)
@@ -8379,6 +9079,8 @@ async def bot_callback_handler(event):
         profile["min_video_quality"] = 0
         profile["skip_link_videos"] = False
         profile["blocked_keywords"] = []
+        profile["require_keywords_enabled"] = False
+        profile["required_keywords"] = []
         profile["media_filter"] = "video_only"
         save_state()
         await event.answer("♻️ সব ভিডিও ফিল্টার রিসেট করা হয়েছে!")
@@ -8463,10 +9165,32 @@ async def bot_callback_handler(event):
 
     if cmd == "rst_bw":
         profile["reupload_bytes"] = 0
+        profile["bandwidth_guard_notified"] = False
         save_state()
         await event.answer("📉 ব্যান্ডউইথ মিটার রিসেট করা হয়েছে!", alert=False)
         txt, btns = build_tools_and_stats_text_and_buttons(prof_key)
         await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "s_wm":
+        _clear_pending_prompts(cb_uid, keep="filter")
+        pending_filter_inputs[cb_uid] = {
+            "prof_key": prof_key,
+            "mode": "wm",
+            "field": "caption_watermark",
+            "created_at": time.monotonic(),
+        }
+        cur_wm = profile.get("caption_watermark") or "কোনোটি সেট নেই"
+        await event.answer()
+        await safe_edit_message(
+            event,
+            f"🏷️ <b>কাস্টম ক্যাপশন ট্যাগ / ওয়াটারমার্ক সেট করুন</b>\n\n"
+            f"📌 <b>বর্তমান ট্যাগ:</b> <code>{h(cur_wm)}</code>\n\n"
+            f"✍️ এখন আপনার চ্যানেলের নাম বা লিংক পাঠান (যেমন: <code>@MyChannel</code>)।\n"
+            f"• এটি সেট করলে প্রতিটি ভিডিওর ক্যাপশনের নিচে স্বয়ংক্রিয়ভাবে যুক্ত হবে।\n"
+            f"• বন্ধ বা মুছতে <code>0</code> পাঠান।",
+            buttons=[[Button.inline("❌ বাতিল করুন", f"cfg:{prof_key}".encode())]],
+        )
         return
 
     if cmd == "cfg":
@@ -8486,7 +9210,23 @@ async def bot_callback_handler(event):
         elif key == "dlr":
             new_dlr = not profile.get("allow_download_reupload", True)
             profile["allow_download_reupload"] = new_dlr
+            if new_dlr:
+                profile["bandwidth_guard_notified"] = False
             await event.answer("🟢 ডাউনলোড-আপলোড চালু হয়েছে!" if new_dlr else "🔴 ডাউনলোড-আপলোড বন্ধ হয়েছে (শুধু ডিরেক্ট অটো-ফরোয়ার্ড চলবে)!")
+        elif key == "bwl":
+            bwl_choices = [3500, 1000, 2000, 4500, 0]
+            cur_bwl = int(profile.get("bandwidth_limit_mb", 3500) or 0)
+            nxt_bwl = bwl_choices[(bwl_choices.index(cur_bwl) + 1) % len(bwl_choices)] if cur_bwl in bwl_choices else 3500
+            profile["bandwidth_limit_mb"] = nxt_bwl
+            profile["bandwidth_guard_notified"] = False
+            await event.answer(f"🛡️ ব্যান্ডউইথ গার্ড লিমিট: {nxt_bwl} MB" if nxt_bwl else "🛡️ ব্যান্ডউইথ গার্ড: সীমাহীন")
+        elif key == "spd":
+            spd_choices = ["safe", "balanced", "turbo"]
+            cur_spd = profile.get("sync_speed_mode", "balanced")
+            nxt_spd = spd_choices[(spd_choices.index(cur_spd) + 1) % len(spd_choices)] if cur_spd in spd_choices else "balanced"
+            profile["sync_speed_mode"] = nxt_spd
+            spd_msg = {"safe": "🐢 অতি নিরাপদ মোড", "balanced": "⚡ ব্যালান্সড মোড", "turbo": "🚀 টার্বো ফাস্ট মোড"}[nxt_spd]
+            await event.answer(f"⏱️ সিঙ্ক স্পিড: {spd_msg}")
         elif key == "mxs":
             choices = [0, 50, 100, 200, 500]
             cur_mb = int(profile.get("max_video_mb", 0) or 0)
@@ -8494,7 +9234,13 @@ async def bot_callback_handler(event):
             profile["max_video_mb"] = nxt_mb
             await event.answer(f"📏 সর্বোচ্চ ভিডিও সাইজ: {nxt_mb} MB" if nxt_mb else "📏 সর্বোচ্চ ভিডিও সাইজ: সীমাহীন")
         elif key == "cap":
-            profile["caption_mode"] = "none" if profile.get("caption_mode", "original") == "original" else "original"
+            has_wm = bool(str(profile.get("caption_watermark", "") or "").strip())
+            cur_cm = profile.get("caption_mode", "original")
+            if has_wm:
+                order = ["original", "append", "none"]
+                profile["caption_mode"] = order[(order.index(cur_cm) + 1) % len(order)] if cur_cm in order else "original"
+            else:
+                profile["caption_mode"] = "none" if cur_cm == "original" else "original"
             await event.answer("📝 ক্যাপশন মোড পরিবর্তন হয়েছে!")
         elif key == "flt":
             profile["media_filter"] = "all_media" if profile.get("media_filter", "video_only") == "video_only" else "video_only"
@@ -8857,6 +9603,19 @@ async def bot_message_handler(event):
             txt, btns = build_filter_menu_text_and_buttons(f_pk)
             await event.reply("❌ কাস্টম ইনপুট বাতিল হয়েছে।\n\n" + txt, buttons=btns)
             return
+        if fi.get("mode") == "wm":
+            pending_filter_inputs.pop(hunt_sender_key, None)
+            s_prof = get_profile(f_pk)
+            cleaned_wm = "" if raw_text.strip().lower() in ("0", "clear", "off", "none") else raw_text.strip()[:120]
+            s_prof["caption_watermark"] = cleaned_wm
+            if cleaned_wm:
+                s_prof["caption_mode"] = "append"
+            elif s_prof.get("caption_mode") == "append":
+                s_prof["caption_mode"] = "original"
+            save_state()
+            msg_wm = f"✅ <b>কাস্টম ট্যাগ সেট হয়েছে:</b> <code>{h(cleaned_wm)}</code> (অটো-অ্যাপেন্ড চালু)" if cleaned_wm else "♻️ কাস্টম ট্যাগ মুছে ফেলা হয়েছে।"
+            await event.reply(f"{msg_wm}\n\n{get_settings_text(f_pk)}", buttons=get_settings_buttons(f_pk))
+            return
         if fi.get("mode") == "kw":
             kws = parse_keyword_list_input(raw_text)
             pending_filter_inputs.pop(hunt_sender_key, None)
@@ -8867,6 +9626,39 @@ async def bot_message_handler(event):
             txt, btns = build_filter_menu_text_and_buttons(f_pk)
             await event.reply(
                 f"✅ <b>ব্লকড কীওয়ার্ড আপডেট হয়েছে:</b> <code>{h(kw_summary)}</code>\n\n{txt}",
+                buttons=btns,
+            )
+            return
+        if fi.get("mode") == "req_kw":
+            kws = parse_keyword_list_input(raw_text)
+            pending_filter_inputs.pop(hunt_sender_key, None)
+            f_prof = get_profile(f_pk)
+            f_prof["required_keywords"] = kws
+            if not kws:
+                f_prof["require_keywords_enabled"] = False
+                save_state()
+                txt, btns = build_kw_menu_text_and_buttons(f_pk)
+                await event.reply("♻️ কীওয়ার্ড মুছে ফেলা হয়েছে ও কীওয়ার্ড ফিল্টার বন্ধ হয়েছে।\n\n" + txt, buttons=btns)
+                return
+            save_state()
+            if f_prof.get("require_keywords_enabled", False):
+                kw_st = get_active_kw_search(f_pk)
+                if kw_st.get("running"):
+                    txt, btns = build_kw_menu_text_and_buttons(f_pk)
+                    await event.reply(f"✅ <b>কীওয়ার্ড সেট হয়েছে:</b> <code>{h(', '.join(kws))}</code>\n(আগের সার্চ চলছে, একটু পর আবার খুঁজুন চাপুন)\n\n{txt}", buttons=btns)
+                    return
+                status_msg = await event.reply(
+                    f"🎯 <b>কীওয়ার্ড সেট হয়েছে! সব গ্রুপে অটো-সার্চ ও ফরোয়ার্ড শুরু হচ্ছে...</b>\n🔑 কীওয়ার্ড: <code>{h(', '.join(kws))}</code>",
+                    buttons=[[Button.inline("🛑 থামান", f"kw_stp:{f_pk}".encode())]],
+                )
+                kw_st["task"] = asyncio.create_task(
+                    run_keyword_search_and_forward_task(f_pk, f_prof.get("active_account_id"), kws, event.chat_id, status_msg.id)
+                )
+                return
+            txt, btns = build_kw_menu_text_and_buttons(f_pk)
+            await event.reply(
+                f"✅ <b>কীওয়ার্ড সংরক্ষিত হয়েছে:</b> <code>{h(', '.join(kws))}</code>\n"
+                f"<i>এখন '🟢 প্রথমে অ্যাক্টিভ করুন' অথবা '🚀 এখনই সব গ্রুপে খুঁজুন' চাপুন।</i>\n\n{txt}",
                 buttons=btns,
             )
             return
