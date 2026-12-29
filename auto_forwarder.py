@@ -7706,32 +7706,44 @@ def make_login_client() -> TelegramClient:
         system_lang_code="en",
     )
 
+def get_sent_code_length(sent) -> int:
+    """Extracts expected OTP code length from Telegram SentCode object (supports 5, 6, or up to 8 digits)."""
+    raw_len = getattr(getattr(sent, "type", None), "length", None)
+    try:
+        n = int(raw_len or 5)
+    except (TypeError, ValueError):
+        n = 5
+    return max(5, min(8, n))
+
 def describe_sent_code(sent) -> str:
     t_name = type(getattr(sent, "type", None)).__name__
     nt_name = type(getattr(sent, "next_type", None)).__name__
-    logger.info(f"SentCode delivery: type={t_name}, next_type={nt_name}")
+    code_len = get_sent_code_length(sent)
+    logger.info(f"SentCode delivery: type={t_name}, len={code_len}, next_type={nt_name}")
     if "App" in t_name:
         return (
-            "📲 কোডটি <b>SMS-এ নয়</b>, আপনার ওই অ্যাকাউন্টের <b>টেলিগ্রাম অ্যাপের 'Telegram' অফিশিয়াল চ্যাটে</b> পাঠানো হয়েছে!\n"
+            f"📲 {code_len} ডিজিটের কোডটি <b>SMS-এ নয়</b>, আপনার ওই অ্যাকাউন্টের <b>টেলিগ্রাম অ্যাপের 'Telegram' অফিশিয়াল চ্যাটে</b> পাঠানো হয়েছে!\n"
             "<i>(যদি টেলিগ্রাম অ্যাপে না পান তবে নিচের '🔄 SMS/কল-এ পাঠান' বাটনে চাপুন অথবা '📷 QR কোড' ব্যবহার করুন)</i>"
         )
     if "Sms" in t_name:
-        return "📩 কোডটি আপনার নম্বরে <b>SMS</b>-এ পাঠানো হয়েছে। না পেলে নিচের '🔄 SMS/কল-এ পাঠান' অথবা '📷 QR কোড' ব্যবহার করুন।"
+        return f"📩 আপনার নম্বরে <b>SMS</b>-এ {code_len} ডিজিটের কোড পাঠানো হয়েছে। না পেলে নিচের '🔄 SMS/কল-এ পাঠান' অথবা '📷 QR কোড' ব্যবহার করুন।"
     if "Call" in t_name or "MissedCall" in t_name:
-        return "📞 আপনার নম্বরে টেলিগ্রাম থেকে একটি <b>ভয়েস কল / মিসড কল</b> যাবে (শেষের ৫ ডিজিট হলো কোড)।"
+        return f"📞 আপনার নম্বরে টেলিগ্রাম থেকে একটি <b>ভয়েস কল / মিসড কল</b> যাবে (শেষের {code_len} ডিজিট হলো কোড)।"
     if "Email" in t_name:
         return "📧 টেলিগ্রাম এই নম্বরের জন্য ইমেইল ভেরিফিকেশন চাইছে! ইমেইল না থাকলে নিচের '📷 QR কোড' ব্যবহার করুন।"
-    return f"📨 ডেলিভারি মাধ্যম: <code>{h(t_name)}</code>"
+    return f"📨 ডেলিভারি মাধ্যম: <code>{h(t_name)}</code> ({code_len} ডিজিট)"
 
-def build_numpad_text(code_digits: str, phone: str, delivery_note: str = "") -> str:
-    padded = (code_digits + "_____")[:5]
+def build_numpad_text(code_digits: str, phone: str, delivery_note: str = "", code_len: int | None = None) -> str:
+    target_len = max(5, min(8, int(code_len))) if code_len else 6
+    slot_len = max(target_len, len(code_digits))
+    padded = (code_digits + ("_" * slot_len))[:slot_len]
     spaced = " ".join(list(padded))
-    note_block = f"\n{delivery_note}\n" if delivery_note else "\nআপনার টেলিগ্রাম অ্যাপের 'Telegram' চ্যাটে বা SMS-এ ৫ ডিজিটের কোড পাঠানো হয়েছে।\n"
+    note_block = f"\n{delivery_note}\n" if delivery_note else f"\nআপনার টেলিগ্রাম অ্যাপের 'Telegram' চ্যাটে বা SMS-এ {slot_len} ডিজিটের কোড পাঠানো হয়েছে।\n"
     return (
         f"🔐 <b>টেলিগ্রাম ভেরিফিকেশন কোড দিন</b>\n\n"
         f"📱 নম্বর: <code>{h(phone)}</code>"
         f"{note_block}\n"
-        f"⚠️ <i>নিরাপত্তার জন্য কোডটি সরাসরি চ্যাটে না লিখে নিচের বাটনে চাপ দিয়ে বসান:</i>\n\n"
+        f"⚠️ <i>নিরাপত্তার জন্য কোডটি সরাসরি চ্যাটে না লিখে নিচের বাটনে চাপ দিয়ে বসান (৫ বা ৬ ডিজিট সাপোর্টেড):</i>\n\n"
         f"📝 কোড: <code>[ {spaced} ]</code>"
     )
 
@@ -8394,10 +8406,11 @@ async def bot_callback_handler(event):
                 resent = await st["client"](functions.auth.ResendCodeRequest(st["phone"], st["hash"]))
                 st["hash"] = resent.phone_code_hash
                 st["delivery_note"] = describe_sent_code(resent)
+                st["code_len"] = get_sent_code_length(resent)
                 st["digits"] = ""
                 await safe_edit_message(
                     event,
-                    build_numpad_text("", st["phone"], st["delivery_note"]),
+                    build_numpad_text("", st["phone"], st["delivery_note"], code_len=st["code_len"]),
                     buttons=build_numpad_buttons("", st["prof_key"]),
                 )
             except Exception as re_err:
@@ -8416,22 +8429,23 @@ async def bot_callback_handler(event):
         if action == "del":
             st["digits"] = st["digits"][:-1]
             await event.answer()
-            await safe_edit_message(event, build_numpad_text(st["digits"], st["phone"], st.get("delivery_note", "")), buttons=build_numpad_buttons(st["digits"], st.get("prof_key", "")))
+            await safe_edit_message(event, build_numpad_text(st["digits"], st["phone"], st.get("delivery_note", ""), code_len=st.get("code_len")), buttons=build_numpad_buttons(st["digits"], st.get("prof_key", "")))
             return
 
         if action.isdigit():
-            if len(st["digits"]) < 5:
+            max_digits = max(6, int(st.get("code_len", 6) or 6))
+            if len(st["digits"]) < max_digits:
                 st["digits"] += action
                 await event.answer()
-                await safe_edit_message(event, build_numpad_text(st["digits"], st["phone"], st.get("delivery_note", "")), buttons=build_numpad_buttons(st["digits"], st.get("prof_key", "")))
+                await safe_edit_message(event, build_numpad_text(st["digits"], st["phone"], st.get("delivery_note", ""), code_len=st.get("code_len")), buttons=build_numpad_buttons(st["digits"], st.get("prof_key", "")))
             else:
-                await event.answer("৫ ডিজিট পূর্ণ হয়েছে! ✅ কনফার্ম চাপুন।", alert=False)
+                await event.answer(f"{max_digits} ডিজিট পূর্ণ হয়েছে! ✅ কনফার্ম চাপুন।", alert=False)
             return
 
         if action == "ok":
             code = st["digits"]
             if len(code) < 5:
-                await event.answer("⚠️ আগে ৫ ডিজিটের কোডটি চাপুন!", alert=True)
+                await event.answer("⚠️ আগে ৫ বা ৬ ডিজিটের কোডটি চাপুন!", alert=True)
                 return
             await event.answer("⏳ যাচাই করা হচ্ছে...", alert=False)
             tmp: TelegramClient = st["client"]
@@ -8449,7 +8463,7 @@ async def bot_callback_handler(event):
                 )
             except PhoneCodeInvalidError:
                 st["digits"] = ""
-                await safe_edit_message(event, "❌ <b>কোডটি ভুল ছিল!</b> আবার সঠিক কোড চাপুন:\n\n" + build_numpad_text("", st["phone"], st.get("delivery_note", "")), buttons=build_numpad_buttons("", st.get("prof_key", "")))
+                await safe_edit_message(event, "❌ <b>কোডটি ভুল ছিল!</b> আবার সঠিক কোড চাপুন:\n\n" + build_numpad_text("", st["phone"], st.get("delivery_note", ""), code_len=st.get("code_len")), buttons=build_numpad_buttons("", st.get("prof_key", "")))
             except PhoneCodeExpiredError:
                 try:
                     await tmp.disconnect()
@@ -9528,16 +9542,18 @@ async def bot_message_handler(event):
                 await tmp_client.connect()
                 sent = await tmp_client.send_code_request(phone)
                 delivery_note = describe_sent_code(sent)
+                code_len = get_sent_code_length(sent)
                 st["step"] = "WAIT_OTP"
                 st["phone"] = phone
                 st["client"] = tmp_client
                 st["hash"] = sent.phone_code_hash
                 st["delivery_note"] = delivery_note
+                st["code_len"] = code_len
                 st["digits"] = ""
                 await bot_client.edit_message(
                     event.chat_id,
                     wait_msg.id,
-                    build_numpad_text("", phone, delivery_note),
+                    build_numpad_text("", phone, delivery_note, code_len=code_len),
                     buttons=build_numpad_buttons("", st["prof_key"])
                 )
             except Exception as e:
@@ -9557,9 +9573,10 @@ async def bot_message_handler(event):
             return
 
         if st["step"] == "WAIT_OTP":
-            # Allow typed code with separators/spaces like "1 2 3 4 5" or "12-345" as backup to numpad
+            # Allow typed code with separators/spaces like "1 2 3 4 5" or "123-456" as backup to numpad
             digits = re.sub(r"\D", "", raw_text)
-            if 5 <= len(digits) <= 6 and pending_logins.get(event.sender_id) is st:
+            max_typed_len = max(6, int(st.get("code_len", 6) or 6))
+            if 5 <= len(digits) <= max_typed_len and pending_logins.get(event.sender_id) is st:
                 try:
                     await event.delete()
                 except Exception:
