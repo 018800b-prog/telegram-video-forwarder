@@ -1321,7 +1321,7 @@ async def wait_out_flood(
             if prof_key:
                 btns.append([Button.inline("👤 অন্য অ্যাকাউন্ট দিয়ে চালাতে চাপুন", f"acc:{prof_key}".encode())])
             try:
-                await bot_client.edit_message(
+                await safe_edit_by_id(
                     reply_chat_id,
                     status_msg_id,
                     f"⏳ <b>টেলিগ্রাম স্প্যাম-গার্ড বিরতি (অটো চলবে)</b>\n\n"
@@ -1555,8 +1555,30 @@ def message_has_external_link(message) -> bool:
             return True
     return False
 
+_NON_FILE_MEDIA_TYPES = tuple(
+    t for t in (
+        getattr(types, "MessageMediaEmpty", None),
+        getattr(types, "MessageMediaWebPage", None),
+        getattr(types, "MessageMediaPoll", None),
+        getattr(types, "MessageMediaGeo", None),
+        getattr(types, "MessageMediaGeoLive", None),
+        getattr(types, "MessageMediaVenue", None),
+        getattr(types, "MessageMediaContact", None),
+        getattr(types, "MessageMediaDice", None),
+        getattr(types, "MessageMediaGame", None),
+        getattr(types, "MessageMediaInvoice", None),
+        getattr(types, "MessageMediaUnsupported", None),
+        getattr(types, "MessageMediaStory", None),
+        getattr(types, "MessageMediaGiveaway", None),
+        getattr(types, "MessageMediaGiveawayResults", None),
+    ) if t is not None
+)
+
 def is_eligible_media(message, profile: dict) -> bool:
-    if not message or not getattr(message, "media", None):
+    media_obj = getattr(message, "media", None) if message else None
+    if not message or not media_obj:
+        return False
+    if _NON_FILE_MEDIA_TYPES and isinstance(media_obj, _NON_FILE_MEDIA_TYPES):
         return False
     # Always skip Telegram stickers (.webm / .tgs / .webp / custom emoji) in ALL modes
     if is_sticker_message(message):
@@ -1578,7 +1600,13 @@ def is_eligible_media(message, profile: dict) -> bool:
         req_kws = profile.get("required_keywords") or []
         if req_kws:
             cid = getattr(message, "chat_id", None) or 0
-            src_title_hint = (profile.get("source_titles", {}) or {}).get(str(cid), "")
+            canon_cid = to_canonical_id(cid) if cid else 0
+            src_titles = profile.get("source_titles", {}) or {}
+            src_title_hint = (
+                src_titles.get(str(cid), "")
+                or src_titles.get(str(canon_cid), "")
+                or src_titles.get(f"-100{canon_cid}", "")
+            )
             if not message_matches_any_keyword(message, req_kws, extra_text=src_title_hint):
                 return False
 
@@ -1586,6 +1614,19 @@ def is_eligible_media(message, profile: dict) -> bool:
     m_filter = profile.get("media_filter", "video_only")
     if m_filter != "all_media":
         if not is_vid:
+            return False
+    elif not is_vid:
+        has_sendable = bool(
+            getattr(message, "photo", None)
+            or getattr(message, "document", None)
+            or getattr(message, "video", None)
+            or getattr(message, "video_note", None)
+            or getattr(message, "audio", None)
+            or getattr(message, "voice", None)
+            or getattr(message, "gif", None)
+            or isinstance(media_obj, (types.MessageMediaPhoto, types.MessageMediaDocument))
+        )
+        if not has_sendable:
             return False
 
     if is_vid:
@@ -3890,7 +3931,7 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
     src_client = user_clients.get(acc_id) if (acc_id and acc_id in user_clients) else None
 
     if not src_client:
-        await bot_client.edit_message(
+        await safe_edit_by_id(
             reply_chat_id, status_msg_id,
             "⚠️ পুরোনো হিস্টোরি সিঙ্ক করতে হলে আপনার অ্যাকাউন্টটি কানেক্ট থাকতে হবে!\n"
             "নিচের বাটন থেকে অ্যাকাউন্ট কানেক্ট করুন:",
@@ -3901,7 +3942,7 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
         return
 
     if not source_ids or not target_ids:
-        await bot_client.edit_message(
+        await safe_edit_by_id(
             reply_chat_id, status_msg_id,
             "⚠️ সোর্স এবং টার্গেট উভয় গ্রুপ সিলেক্ট থাকতে হবে!",
             buttons=[[Button.inline("🔙 মূল মেন্যু", f"home:{prof_key}".encode())]]
@@ -3969,7 +4010,7 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
         last_edit = now
         exp_txt = f" (মোট: ~<code>{cur_expected}</code>)" if cur_expected > 0 else ""
         try:
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id,
                 status_msg_id,
                 f"⚡ <b>মাল্টি-সিঙ্ক চলছে ({mode_label})...</b>\n\n"
@@ -4319,7 +4360,7 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
     except Exception as e:
         logger.error(f"Bulk sync error [{prof_key}]: {e}")
         try:
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id,
                 status_msg_id,
                 f"❌ সিঙ্ক সমস্যা: <code>{h(e)}</code>\n(কপি হয়েছিল: {copied} টি)",
@@ -4335,7 +4376,7 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
         elif copied == 0 and skipped_protected > 0:
             hint_note = "\n\n💡 <i>সোর্স গ্রুপ প্রোটেক্টেড হওয়ায় ও 'ডাউনলোড-আপলোড' বন্ধ থাকায় স্কিপ হয়েছে — ⚙️ সেটিংস থেকে চালু করতে পারেন।</i>"
         try:
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id,
                 status_msg_id,
                 f"{status_hdr}\n\n"
@@ -4349,7 +4390,7 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
     finally:
         if was_cancelled:
             try:
-                await bot_client.edit_message(
+                await safe_edit_by_id(
                     reply_chat_id,
                     status_msg_id,
                     f"🛑 <b>সিঙ্ক তাৎক্ষণিকভাবে বন্ধ করা হয়েছে!</b>\n\n"
@@ -4709,7 +4750,7 @@ async def send_link_hunt_report(
 
     if not matches_sorted:
         try:
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id,
                 status_msg_id,
                 summary + f"\n\n😔 এই গ্রুপে {HUNT_MIN_VIDEOS}টি বা তার বেশি ভিডিও আছে এমন কোনো কার্যকর লিংক পাওয়া যায়নি।",
@@ -4725,7 +4766,7 @@ async def send_link_hunt_report(
         return
 
     try:
-        await bot_client.edit_message(
+        await safe_edit_by_id(
             reply_chat_id,
             status_msg_id,
             summary + f"\n\n👇 <b>নিচে {HUNT_MIN_VIDEOS}+ ভিডিওযুক্ত সব লিংকের তালিকা দেওয়া হলো:</b>",
@@ -4846,7 +4887,7 @@ async def run_link_hunter(prof_key: str, acc_id: int | None, target_input: str, 
 
     uc = user_clients.get(acc_id) if (acc_id and acc_id in user_clients) else None
     if not uc:
-        await bot_client.edit_message(
+        await safe_edit_by_id(
             reply_chat_id,
             status_msg_id,
             "⚠️ গ্রুপ লিংক চেক করতে হলে আপনার টেলিগ্রাম অ্যাকাউন্ট কানেক্ট থাকতে হবে!",
@@ -4879,7 +4920,7 @@ async def run_link_hunter(prof_key: str, acc_id: int | None, target_input: str, 
                 "একটানা অনেক লিংক/গ্রুপ যাচাই করায় টেলিগ্রাম মূল গ্রুপ খুলতে সাময়িক রেট-লিমিট দিয়েছে",
                 detail=str(target_input),
             )
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id,
                 status_msg_id,
                 f"⏳ টেলিগ্রাম রেট-লিমিটের কারণে এখন এই লিংকটি খোলা যাচ্ছে না (<b>{h(format_duration_bn(fl.seconds))}</b> বিরতি)।",
@@ -4898,7 +4939,7 @@ async def run_link_hunter(prof_key: str, acc_id: int | None, target_input: str, 
                 "too_many_channels": "আপনার অ্যাকাউন্টে সর্বোচ্চ চ্যানেল জয়েন লিমিট পূর্ণ হয়েছে",
             }.get(note, "গ্রুপটি পাওয়া যায়নি")
             logger.warning(f"🔎 [LinkHunter:{prof_key}] Cannot open start chat ({target_input!r}): note={note}")
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id,
                 status_msg_id,
                 f"❌ মূল গ্রুপটি খোলা যায়নি: <b>{reason_bn}</b>\n🔗 <code>{h(target_input)}</code>",
@@ -4910,7 +4951,7 @@ async def run_link_hunter(prof_key: str, acc_id: int | None, target_input: str, 
         start_canon = to_canonical_id(start_pid)
         start_title = getattr(start_ent, "title", None) or getattr(start_ent, "username", str(start_pid))
 
-        await bot_client.edit_message(
+        await safe_edit_by_id(
             reply_chat_id,
             status_msg_id,
             f"🔍 <b>গ্রুপ থেকে সব লিংক সংগ্রহ করা হচ্ছে...</b>\n\n"
@@ -4944,7 +4985,7 @@ async def run_link_hunter(prof_key: str, acc_id: int | None, target_input: str, 
             if now_m - last_edit >= 3.5:
                 last_edit = now_m
                 try:
-                    await bot_client.edit_message(
+                    await safe_edit_by_id(
                         reply_chat_id,
                         status_msg_id,
                         f"🔍 <b>গ্রুপ থেকে সব লিংক খোঁজা হচ্ছে...</b>\n\n"
@@ -4971,7 +5012,7 @@ async def run_link_hunter(prof_key: str, acc_id: int | None, target_input: str, 
             return
 
         try:
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id,
                 status_msg_id,
                 f"🔎 <b>স্ক্যান সম্পন্ন: <code>{scanned_msgs}</code> টি মেসেজে <code>{raw_links_total}</code> টি লিংক (ইউনিক: <code>{len(link_items)}</code> টি)!</b>\n\n"
@@ -5054,7 +5095,7 @@ async def run_link_hunter(prof_key: str, acc_id: int | None, target_input: str, 
                                 break
                             stop_reason = f"টেলিগ্রাম লিমিটের ({fl.seconds}s) কারণে বিরতি"
                             raise StopAsyncIteration
-                        await bot_client.edit_message(
+                        await safe_edit_by_id(
                             reply_chat_id,
                             status_msg_id,
                             f"⏳ <b>টেলিগ্রাম রেট-লিমিটের কারণে {fl.seconds} সেকেন্ড অপেক্ষা করে বাকিগুলো চেক করবে...</b>\n"
@@ -5111,7 +5152,7 @@ async def run_link_hunter(prof_key: str, acc_id: int | None, target_input: str, 
                     if fl.seconds > 240:
                         stop_reason = f"টেলিগ্রাম লিমিটের ({fl.seconds}s) কারণে বিরতি"
                         break
-                    await bot_client.edit_message(
+                    await safe_edit_by_id(
                         reply_chat_id,
                         status_msg_id,
                         f"⏳ <b>ভিডিও গণনায় {fl.seconds} সেকেন্ড বিরতি (অটো চলবে)...</b>\n"
@@ -5144,7 +5185,7 @@ async def run_link_hunter(prof_key: str, acc_id: int | None, target_input: str, 
             if now_m - last_edit >= 3.0 or idx == len(link_items):
                 last_edit = now_m
                 try:
-                    await bot_client.edit_message(
+                    await safe_edit_by_id(
                         reply_chat_id,
                         status_msg_id,
                         f"🔎 <b>লিংক যাচাই চলছে...</b>\n\n"
@@ -5563,7 +5604,7 @@ async def run_user_export(
     if uc is None:
         export_state["running"] = False
         export_state["task"] = None
-        await bot_client.edit_message(
+        await safe_edit_by_id(
             reply_chat_id,
             status_msg_id,
             "⚠️ অ্যাকাউন্ট সংযুক্ত নেই। আগে <b>📲 এই অ্যাকাউন্ট কানেক্ট করুন</b> চাপুন।",
@@ -5579,7 +5620,7 @@ async def run_user_export(
             except Exception:
                 src_ent = None
         if src_ent is None:
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id,
                 status_msg_id,
                 "❌ নির্বাচিত সোর্স গ্রুপ খুঁজে পাওয়া যায়নি বা অ্যাকাউন্টটি সেই গ্রুপে জয়েন নেই।",
@@ -5597,7 +5638,7 @@ async def run_user_export(
                 return
             last_edit = now_m
             try:
-                await bot_client.edit_message(
+                await safe_edit_by_id(
                     reply_chat_id,
                     status_msg_id,
                     f"👤 <b>ইউজারনেম ও নম্বর সংগ্রহ চলছে...</b>\n\n"
@@ -5624,7 +5665,7 @@ async def run_user_export(
         ]
 
         if stop_reason.startswith("অ্যাডমিন পারমিশন") and not records:
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id,
                 status_msg_id,
                 f"🔒 <b>মেম্বার লিস্ট পাওয়া যায়নি!</b>\n\n"
@@ -5640,7 +5681,7 @@ async def run_user_export(
 
         if ok:
             note_stop = f"\n⚠️ <b>স্ট্যাটাস:</b> {h(stop_reason)}" if stop_reason else ""
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id,
                 status_msg_id,
                 f"✅ <b>ইউজার তালিকা টার্গেট গ্রুপে পাঠানো হয়েছে!</b>\n\n"
@@ -5652,7 +5693,7 @@ async def run_user_export(
                 buttons=nav_btns,
             )
         else:
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id,
                 status_msg_id,
                 f"❌ <b>টার্গেট গ্রুপে পাঠানো যায়নি!</b>\n\n"
@@ -5871,7 +5912,8 @@ def get_main_menu_text(prof_key: str) -> str:
     if len(t_ids) > 3:
         t_disp += f" (+{len(t_ids)-3}টি)"
 
-    c_mode = "আসল ক্যাপশন" if profile.get("caption_mode") == "original" else "ক্লিন (মুছে ফেলা)"
+    _cm_val = profile.get("caption_mode", "original")
+    c_mode = "আসল ক্যাপশন" if _cm_val == "original" else ("আসল ক্যাপশন + ট্যাগ" if _cm_val == "append" else "ক্লিন (মুছে ফেলা)")
     auto_st = "🟢 চালু" if profile.get("auto_forward_enabled", True) else "🔴 বন্ধ"
     dup_st = "🟢 সক্রিয়" if profile.get("duplicate_protection", True) else "🔴 নিষ্ক্রিয়"
     dlr_st = "🟢 চালু" if profile.get("allow_download_reupload", True) else "🔴 বন্ধ (শুধু ডিরেক্ট)"
@@ -6226,7 +6268,7 @@ async def run_bulk_mute_all_task(prof_key: str, acc_id: int | None, mute: bool, 
     action_bn = "মিউট" if mute else "আনমিউট"
     try:
         if uc is None:
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id, status_msg_id,
                 "⚠️ সব গ্রুপ মিউট/আনমিউট করতে আপনার টেলিগ্রাম অ্যাকাউন্ট কানেক্ট থাকতে হবে।",
                 buttons=[[Button.inline("📲 অ্যাকাউন্ট কানেক্ট করুন", f"login:{prof_key}".encode())], [Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
@@ -6240,7 +6282,7 @@ async def run_bulk_mute_all_task(prof_key: str, acc_id: int | None, mute: bool, 
                 return
             last_upd = time.monotonic()
             try:
-                await bot_client.edit_message(
+                await safe_edit_by_id(
                     reply_chat_id, status_msg_id,
                     f"{'🔇' if mute else '🔊'} <b>সব গ্রুপ {action_bn} করা হচ্ছে...</b>\n"
                     f"📊 চেক: <code>{sc}</code> টি | আপডেট: <code>{upd}</code> টি",
@@ -6251,7 +6293,7 @@ async def run_bulk_mute_all_task(prof_key: str, acc_id: int | None, mute: bool, 
         res = await apply_mute_all_groups(uc, acc_id, mute=mute, progress_cb=_prog)
         if res.get("ok"):
             icon = "🔇" if mute else "🔊"
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id, status_msg_id,
                 f"{icon} <b>সব গ্রুপ সফলভাবে {action_bn} করা হয়েছে!</b>\n\n"
                 f"• গ্লোবাল গ্রুপ ও চ্যানেল সেটিংস: ✅ আপডেটেড\n"
@@ -6260,7 +6302,7 @@ async def run_bulk_mute_all_task(prof_key: str, acc_id: int | None, mute: bool, 
                 buttons=[[Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode()), Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
             )
         else:
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id, status_msg_id,
                 f"⚠️ সব গ্রুপ {action_bn} সম্পূর্ণ হয়নি: <code>{h(res.get('error', 'unknown'))}</code>",
                 buttons=[[Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
@@ -6282,7 +6324,7 @@ async def run_banned_cleanup_task(prof_key: str, reply_chat_id: int, status_msg_
             )
         else:
             body = f"🟢 <b>সবগুলো গ্রুপ সুস্থ আছে!</b>\n\n🔎 মোট <code>{chk}</code> টি সোর্স/টার্গেট/অটো-জয়েন গ্রুপ যাচাই করে কোনো ব্যানড বা নষ্ট গ্রুপ পাওয়া যায়নি।"
-        await bot_client.edit_message(
+        await safe_edit_by_id(
             reply_chat_id, status_msg_id, body,
             buttons=[[Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode()), Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
         )
@@ -6297,7 +6339,7 @@ async def run_low_video_cleanup_task(
     lbl = "০-ভিডিও" if min_videos == 1 else f"<{min_videos} ভিডিও"
     try:
         if uc is None:
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id, status_msg_id,
                 f"⚠️ {lbl} গ্রুপ যাচাই করতে অ্যাকাউন্ট কানেক্ট থাকতে হবে।",
                 buttons=[[Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
@@ -6311,7 +6353,7 @@ async def run_low_video_cleanup_task(
                 return
             last_upd = time.monotonic()
             try:
-                await bot_client.edit_message(
+                await safe_edit_by_id(
                     reply_chat_id, status_msg_id,
                     f"🗑️ <b>{lbl} গ্রুপ ফিল্টার ও ডিলিট চলছে...</b>\n\n"
                     f"🔎 যাচাই হয়েছে: <code>{chk}</code> টি | 🚪 ডিলিট/লিভ: <code>{del_n}</code> টি\n"
@@ -6339,7 +6381,7 @@ async def run_low_video_cleanup_task(
                 f"🔎 মোট <code>{res['checked']}</code> টি গ্রুপ যাচাই করা হয়েছে "
                 f"(আপনার টার্গেট গ্রুপগুলো নিরাপদ রাখা হয়েছে)।"
             )
-        await bot_client.edit_message(
+        await safe_edit_by_id(
             reply_chat_id, status_msg_id, body,
             buttons=[
                 [Button.inline("🎛️ ফিল্টার মেনু", f"flt:{prof_key}".encode()), Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode())],
@@ -6397,7 +6439,7 @@ async def run_restricted_source_check_task(
     uc = user_clients.get(acc_id) if acc_id else None
     try:
         if uc is None:
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id, status_msg_id,
                 "⚠️ প্রোটেক্টেড সোর্স চেক করতে আপনার টেলিগ্রাম অ্যাকাউন্ট কানেক্ট থাকতে হবে।",
                 buttons=[[Button.inline("📲 অ্যাকাউন্ট কানেক্ট করুন", f"login:{prof_key}".encode())], [Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
@@ -6437,7 +6479,7 @@ async def run_restricted_source_check_task(
             btns.append([Button.inline("🚫 এই প্রোটেক্টেড সোর্সগুলো বাদ দিন", f"drop_restr:{prof_key}".encode())])
         btns.append([Button.inline("⚙️ সেটিংস", f"cfg:{prof_key}".encode()), Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode())])
         btns.append([Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())])
-        await bot_client.edit_message(reply_chat_id, status_msg_id, body, buttons=btns)
+        await safe_edit_by_id(reply_chat_id, status_msg_id, body, buttons=btns)
     finally:
         active_bulk_tools.pop(prof_key, None)
 
@@ -6655,7 +6697,7 @@ async def run_source_video_audit_task(prof_key: str, acc_id: int | None, reply_c
     uc = user_clients.get(acc_id) if acc_id else None
     try:
         if uc is None:
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id, status_msg_id,
                 "⚠️ সোর্স অডিট চালাতে আপনার টেলিগ্রাম অ্যাকাউন্ট কানেক্ট থাকতে হবে।",
                 buttons=[[Button.inline("📲 অ্যাকাউন্ট কানেক্ট করুন", f"login:{prof_key}".encode())], [Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode())]],
@@ -6663,7 +6705,7 @@ async def run_source_video_audit_task(prof_key: str, acc_id: int | None, reply_c
             return
         profile = get_profile(prof_key)
         if not profile.get("source_ids"):
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id, status_msg_id,
                 "ℹ️ কোনো সোর্স গ্রুপ সিলেক্ট করা নেই।",
                 buttons=[[Button.inline("📥 সোর্স ম্যানেজার", f"src_pg:{prof_key}:0".encode())], [Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode())]],
@@ -6689,7 +6731,7 @@ async def run_source_video_audit_task(prof_key: str, acc_id: int | None, reply_c
         if len(res["items"]) > 12:
             lines.append(f"\n<i>...এবং আরও {len(res['items']) - 12}টি সোর্স রয়েছে।</i>")
 
-        await bot_client.edit_message(
+        await safe_edit_by_id(
             reply_chat_id,
             status_msg_id,
             "\n".join(lines),
@@ -6931,7 +6973,7 @@ async def run_keyword_search_and_forward_task(
     kw_disp = ", ".join(keywords)
     try:
         if uc is None:
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id, status_msg_id,
                 "⚠️ সব গ্রুপে কীওয়ার্ড খুঁজে ফরোয়ার্ড করতে আপনার টেলিগ্রাম অ্যাকাউন্ট কানেক্ট থাকতে হবে।",
                 buttons=[[Button.inline("📲 অ্যাকাউন্ট কানেক্ট করুন", f"login:{prof_key}".encode())], [Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
@@ -6945,7 +6987,7 @@ async def run_keyword_search_and_forward_task(
                 return
             last_upd = time.monotonic()
             try:
-                await bot_client.edit_message(
+                await safe_edit_by_id(
                     reply_chat_id, status_msg_id,
                     f"🎯 <b>কীওয়ার্ড সার্চ ও ফরোয়ার্ড চলছে...</b>\n\n"
                     f"🔑 <b>কীওয়ার্ড:</b> <code>{h(kw_disp)}</code>\n"
@@ -6984,7 +7026,7 @@ async def run_keyword_search_and_forward_task(
         ])
         nav_btns.append([Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())])
 
-        await bot_client.edit_message(reply_chat_id, status_msg_id, summary, buttons=nav_btns)
+        await safe_edit_by_id(reply_chat_id, status_msg_id, summary, buttons=nav_btns)
 
         if not m_groups:
             return
@@ -7307,7 +7349,9 @@ def build_group_clone_menu_text_and_buttons(
     for u, n, _ in connected_accs:
         if u == src_id:
             continue
-        btns.append([Button.inline(f"🚀 টার্গেট: {n[:18]} (১ ক্লিকে অটো জয়েন শুরু)", f"xg_go:{prof_key}:{src_id}:{u}".encode())])
+        cb_go = f"xg_go:{prof_key}:{src_id}:{u}".encode("utf-8")
+        if len(cb_go) <= 64:
+            btns.append([Button.inline(f"🚀 টার্গেট: {n[:18]} (১ ক্লিকে অটো জয়েন শুরু)", cb_go)])
 
     btns.append([Button.inline("➕ আরও অ্যাকাউন্ট কানেক্ট", f"login:{prof_key}".encode()), Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())])
     src_cnt_txt = f" (~<code>{src_cnt}</code>টি গ্রুপ ক্যাশড)" if src_cnt else ""
@@ -7340,7 +7384,7 @@ async def run_account_group_clone_task(
             return
         last_upd = time.monotonic()
         try:
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id, status_msg_id,
                 f"🔄 <b>অ্যাকাউন্ট গ্রুপ ক্লোন জয়েন চলছে...</b>\n\n"
                 f"📤 সোর্স: <b>{h(src_name)}</b> ➡️ 🎯 টার্গেট: <b>{h(tgt_name)}</b>\n"
@@ -7357,7 +7401,7 @@ async def run_account_group_clone_task(
             should_stop_fn=lambda: bool(st.get("should_stop")),
         )
         if not res.get("ok"):
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 reply_chat_id, status_msg_id,
                 f"⚠️ <b>গ্রুপ ক্লোন শুরু করা যায়নি:</b> {h(res.get('error', 'unknown'))}",
                 buttons=[[Button.inline("🔄 আবার চেষ্টা", f"xg_menu:{prof_key}".encode()), Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
@@ -7383,15 +7427,18 @@ async def run_account_group_clone_task(
             f"⏳ অ্যাপ্রুভাল বাকি: <code>{res['pending_approval']}</code> টি | ❌ ব্যর্থ: <code>{res['failed']}</code> টি"
             f"{stop_line}{joined_preview}"
         )
-        await bot_client.edit_message(
+        end_btns = []
+        cb_sw = f"sw_acc:{prof_key}:{tgt_acc_id}".encode("utf-8")
+        if len(cb_sw) <= 64:
+            end_btns.append([Button.inline(f"🔄 {tgt_name[:12]} অ্যাকাউন্ট অ্যাক্টিভ করুন", cb_sw)])
+        end_btns.append([Button.inline("🔄 গ্রুপ ক্লোন মেনু", f"xg_menu:{prof_key}".encode()), Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())])
+        await safe_edit_by_id(
             reply_chat_id, status_msg_id, body,
-            buttons=[
-                [Button.inline(f"🔄 {tgt_name[:12]} অ্যাকাউন্ট অ্যাক্টিভ করুন", f"sw_acc:{prof_key}:{tgt_acc_id}".encode())],
-                [Button.inline("🔄 গ্রুপ ক্লোন মেনু", f"xg_menu:{prof_key}".encode()), Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
-            ],
+            buttons=end_btns,
+            fallback_send=True,
         )
     except asyncio.CancelledError:
-        await bot_client.edit_message(
+        await safe_edit_by_id(
             reply_chat_id, status_msg_id,
             "🛑 <b>অ্যাকাউন্ট গ্রুপ ক্লোন থামানো হয়েছে।</b>",
             buttons=[[Button.inline("🔄 গ্রুপ ক্লোন মেনু", f"xg_menu:{prof_key}".encode()), Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
@@ -7448,8 +7495,10 @@ def build_auto_joined_page_text_and_buttons(prof_key: str, page: int = 0) -> tup
             )
             in_src = bool(gid and to_canonical_id(gid) in src_canons)
             if gid:
-                act_lbl = f"✅ সোর্স হিসেবে আছে: {title[:18]}" if in_src else f"➕ সোর্সে যোগ করুন: {title[:18]}"
-                btns.append([Button.inline(act_lbl, f"aj_src:{prof_key}:{gid}:{page}".encode())])
+                cb_aj = f"aj_src:{prof_key}:{gid}:{page}".encode("utf-8")
+                if len(cb_aj) <= 64:
+                    act_lbl = f"✅ সোর্স হিসেবে আছে: {title[:18]}" if in_src else f"➕ সোর্সে যোগ করুন: {title[:18]}"
+                    btns.append([Button.inline(act_lbl, cb_aj)])
 
     if total_pages > 1:
         nav = []
@@ -7483,15 +7532,57 @@ async def render_auto_joined_page(event, prof_key: str, page: int = 0, toast: st
 
 # ==================== FAST PAGE RENDERERS ====================
 
-async def safe_edit_message(event, text: str, buttons=None):
+def _safe_int(val, default: int | None = None) -> int | None:
     try:
-        return await event.edit(text, buttons=buttons)
+        return int(str(val).strip())
+    except (TypeError, ValueError):
+        return default
+
+def _truncate_html_message(text: str, limit: int = 4050) -> str:
+    s = str(text or "")
+    if len(s) <= limit:
+        return s
+    suffix = "\n\n<i>... (তালিকা সংক্ষিপ্ত করা হয়েছে)</i>"
+    cut = max(0, limit - len(suffix))
+    nl = s.rfind("\n", max(0, cut - 400), cut)
+    if nl > cut // 2:
+        cut = nl
+    head = s[:cut]
+    head = re.sub(r"<[^>]*$", "", head)
+    head = re.sub(r"&[A-Za-z0-9#]{1,12}$", "", head)
+    for tag in ("code", "pre", "b", "i", "s", "u"):
+        opens = len(re.findall(rf"<{tag}(?:\s[^>]*)?>", head))
+        closes = len(re.findall(rf"</{tag}>", head))
+        if opens > closes:
+            head += f"</{tag}>" * (opens - closes)
+    return head + suffix
+
+async def safe_edit_by_id(chat_id: int, msg_id: int, text: str, buttons=None, fallback_send: bool = False):
+    clean_text = _truncate_html_message(text, limit=4050)
+    try:
+        return await bot_client.edit_message(chat_id, msg_id, clean_text, buttons=buttons)
+    except MessageNotModifiedError:
+        return None
+    except Exception as e:
+        err_l = str(e).lower()
+        logger.debug(f"safe_edit_by_id skipped ({type(e).__name__}): {e}")
+        if fallback_send and ("message_id_invalid" in err_l or "not found" in err_l or "to edit" in err_l):
+            try:
+                return await bot_client.send_message(chat_id, clean_text, buttons=buttons)
+            except Exception:
+                return None
+        return None
+
+async def safe_edit_message(event, text: str, buttons=None):
+    clean_text = _truncate_html_message(text, limit=4050)
+    try:
+        return await event.edit(clean_text, buttons=buttons)
     except MessageNotModifiedError:
         return None
     except Exception as e:
         logger.debug(f"Edit fallback to respond: {e}")
         try:
-            return await event.respond(text, buttons=buttons)
+            return await event.respond(clean_text, buttons=buttons)
         except Exception:
             return None
 
@@ -8102,7 +8193,7 @@ async def bot_scan_cmd_handler(event):
     prof_key, acc_id = await resolve_profile_key_from_chat(event)
     status = await event.reply("🔄 টেলিগ্রাম অ্যাকাউন্টের সব গ্রুপ ও চ্যানেল স্ক্যান হচ্ছে...")
     all_items, scan_time = await scan_account_dialogs(acc_id, force_refresh=True)
-    await bot_client.edit_message(
+    await safe_edit_by_id(
         event.chat_id,
         status.id,
         f"✅ <b>স্ক্যান সম্পন্ন!</b> (<code>{scan_time}</code>)\n"
@@ -8357,7 +8448,89 @@ async def bot_audit_cmd_handler(event):
         run_source_video_audit_task(prof_key, acc_id, event.chat_id, status_msg.id)
     )
 
-# ==================== BOT CALLBACK HANDLER ====================
+# ==================== OTP SIGN-IN HELPER & BOT CALLBACK HANDLER ====================
+
+async def _submit_otp_sign_in(uid: int, st: dict, code: str, chat_id: int, cb_event=None):
+    """Shared OTP verification flow for both inline numpad and typed OTP codes."""
+    if st.get("verifying"):
+        if cb_event is not None:
+            await cb_event.answer("⏳ কোড যাচাই চলছে, একটু অপেক্ষা করুন...", alert=False)
+        return
+    st["verifying"] = True
+    if cb_event is not None:
+        await cb_event.answer("⏳ যাচাই করা হচ্ছে...", alert=False)
+
+    tmp = st.get("client")
+    prof_key = st.get("prof_key", str(chat_id))
+
+    async def _reply_or_edit(msg: str, buttons=None):
+        if cb_event is not None:
+            await safe_edit_message(cb_event, msg, buttons=buttons)
+        else:
+            await bot_client.send_message(chat_id, msg, buttons=buttons)
+
+    if tmp is None:
+        pending_logins.pop(uid, None)
+        await _reply_or_edit(
+            "⏰ লগইন সেশন পাওয়া যায়নি বা মেয়াদ শেষ হয়েছে। আবার চেষ্টা করুন।",
+            buttons=[[Button.inline("📲 আবার চেষ্টা করুন", f"login:{prof_key}".encode())]],
+        )
+        st["verifying"] = False
+        return
+
+    try:
+        await tmp.sign_in(phone=st["phone"], code=code, phone_code_hash=st["hash"])
+        if cb_event is not None:
+            await safe_edit_message(cb_event, "✅ ভেরিফিকেশন সফল! গ্রুপসমূহ লোড হচ্ছে...")
+        await complete_inbot_login(uid, st, chat_id)
+    except SessionPasswordNeededError:
+        st["step"] = "WAIT_2FA"
+        await _reply_or_edit(
+            "🔒 <b>আপনার অ্যাকাউন্টে 2-Step Verification পাসওয়ার্ড চালু আছে!</b>\n\n"
+            "এখন চ্যাটে আপনার 2FA পাসওয়ার্ডটি লিখে পাঠান (পড়ার সাথে সাথে নিরাপত্তার জন্য মেসেজটি মুছে ফেলা হবে):",
+            buttons=[[Button.inline("❌ বাতিল", b"num:cancel")]],
+        )
+    except PhoneCodeInvalidError:
+        st["digits"] = ""
+        await _reply_or_edit(
+            "❌ <b>কোডটি ভুল ছিল!</b> আবার সঠিক কোড চাপুন:\n\n"
+            + build_numpad_text("", st["phone"], st.get("delivery_note", ""), code_len=st.get("code_len")),
+            buttons=build_numpad_buttons("", prof_key),
+        )
+    except PhoneCodeExpiredError:
+        try:
+            await tmp.disconnect()
+        except Exception:
+            pass
+        pending_logins.pop(uid, None)
+        await _reply_or_edit(
+            "⏰ কোডের মেয়াদ শেষ হয়েছে। আবার '📲 অ্যাকাউন্ট কানেক্ট করুন' চাপুন।",
+            buttons=[[Button.inline("📲 আবার চেষ্টা করুন", f"login:{prof_key}".encode())]],
+        )
+    except FloodWaitError as fl:
+        wait_txt = format_duration_bn(fl.seconds)
+        if fl.seconds > 60:
+            try:
+                await tmp.disconnect()
+            except Exception:
+                pass
+            pending_logins.pop(uid, None)
+        await _reply_or_edit(
+            f"⏳ <b>টেলিগ্রাম লগইন রেট-লিমিট!</b>\n\n"
+            f"বারবার কোড দেওয়ার কারণে টেলিগ্রাম <code>{h(wait_txt)}</code> অপেক্ষা করতে বলেছে।\n\n"
+            f"💡 চাইলে অপেক্ষা করে আবার চেষ্টা করুন অথবা নিচের <b>📷 QR কোড</b> দিয়ে সাথে সাথে লগইন করুন।",
+            buttons=[
+                [Button.inline("📷 QR কোড দিয়ে কানেক্ট করুন", f"qr_login:{prof_key}".encode())],
+                [Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode())],
+            ],
+        )
+    except Exception as e:
+        await _reply_or_edit(
+            f"❌ লগইন সমস্যা: <code>{h(e)}</code>",
+            buttons=[[Button.inline("🔙 ড্যাশবোর্ড", f"home:{prof_key}".encode())]],
+        )
+    finally:
+        st["verifying"] = False
 
 @bot_client.on(events.CallbackQuery)
 async def bot_callback_handler(event):
@@ -8447,32 +8620,7 @@ async def bot_callback_handler(event):
             if len(code) < 5:
                 await event.answer("⚠️ আগে ৫ বা ৬ ডিজিটের কোডটি চাপুন!", alert=True)
                 return
-            await event.answer("⏳ যাচাই করা হচ্ছে...", alert=False)
-            tmp: TelegramClient = st["client"]
-            try:
-                await tmp.sign_in(phone=st["phone"], code=code, phone_code_hash=st["hash"])
-                await safe_edit_message(event, "✅ ভেরিফিকেশন সফল! গ্রুপসমূহ লোড হচ্ছে...")
-                await complete_inbot_login(uid, st, event.chat_id)
-            except SessionPasswordNeededError:
-                st["step"] = "WAIT_2FA"
-                await safe_edit_message(
-                    event,
-                    "🔒 <b>আপনার অ্যাকাউন্টে 2-Step Verification পাসওয়ার্ড চালু আছে!</b>\n\n"
-                    "এখন চ্যাটে আপনার 2FA পাসওয়ার্ডটি লিখে পাঠান (পড়ার সাথে সাথে নিরাপত্তার জন্য মেসেজটি মুছে ফেলা হবে):",
-                    buttons=[[Button.inline("❌ বাতিল", b"num:cancel")]],
-                )
-            except PhoneCodeInvalidError:
-                st["digits"] = ""
-                await safe_edit_message(event, "❌ <b>কোডটি ভুল ছিল!</b> আবার সঠিক কোড চাপুন:\n\n" + build_numpad_text("", st["phone"], st.get("delivery_note", ""), code_len=st.get("code_len")), buttons=build_numpad_buttons("", st.get("prof_key", "")))
-            except PhoneCodeExpiredError:
-                try:
-                    await tmp.disconnect()
-                except Exception:
-                    pass
-                pending_logins.pop(uid, None)
-                await safe_edit_message(event, "⏰ কোডের মেয়াদ শেষ হয়েছে। আবার '📲 অ্যাকাউন্ট কানেক্ট করুন' চাপুন।", buttons=[[Button.inline("📲 আবার চেষ্টা করুন", f"login:{st['prof_key']}".encode())]])
-            except Exception as e:
-                await safe_edit_message(event, f"❌ লগইন সমস্যা: <code>{h(e)}</code>", buttons=[[Button.inline("🔙 ড্যাশবোর্ড", f"home:{st['prof_key']}".encode())]])
+            await _submit_otp_sign_in(uid, st, code, event.chat_id, cb_event=event)
             return
 
     if raw_data.startswith("qr_login:"):
@@ -8653,8 +8801,11 @@ async def bot_callback_handler(event):
         return
 
     if cmd == "aj_src":
-        cid = int(parts[2])
-        pg = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        cid = _safe_int(parts[2] if len(parts) > 2 else None)
+        if cid is None:
+            await event.answer("⚠️ অবৈধ গ্রুপ ডাটা!", alert=True)
+            return
+        pg = max(0, _safe_int(parts[3] if len(parts) > 3 else None, 0) or 0)
         canon = to_canonical_id(cid)
         src_ids = profile.get("source_ids", [])
         src_titles = profile.get("source_titles", {})
@@ -9130,9 +9281,9 @@ async def bot_callback_handler(event):
         if cst.get("running"):
             await event.answer("⚠️ ইতিমধ্যেই গ্রুপ ক্লোন চলছে!", alert=True)
             return
-        src_uid = int(parts[2])
-        tgt_uid = int(parts[3])
-        if src_uid not in user_clients or tgt_uid not in user_clients:
+        src_uid = _safe_int(parts[2] if len(parts) > 2 else None)
+        tgt_uid = _safe_int(parts[3] if len(parts) > 3 else None)
+        if src_uid is None or tgt_uid is None or src_uid not in user_clients or tgt_uid not in user_clients:
             await event.answer("⚠️ সোর্স ও টার্গেট দুটি অ্যাকাউন্টই কানেক্ট থাকতে হবে!", alert=True)
             return
         await event.answer("🚀 অটো গ্রুপ জয়েন শুরু হচ্ছে...")
@@ -9282,8 +9433,8 @@ async def bot_callback_handler(event):
 
     if cmd == "sw_acc":
         _clear_pending_prompts(cb_uid)
-        new_acc_id = int(parts[2])
-        if new_acc_id in user_clients or str(new_acc_id) in app_state["accounts"]:
+        new_acc_id = _safe_int(parts[2] if len(parts) > 2 else None)
+        if new_acc_id is not None and (new_acc_id in user_clients or str(new_acc_id) in app_state["accounts"]):
             profile["active_account_id"] = new_acc_id
             save_state()
             await event.answer("✅ অ্যাকাউন্ট পরিবর্তন করা হয়েছে!")
@@ -9304,12 +9455,12 @@ async def bot_callback_handler(event):
 
     if cmd == "src_pg":
         _clear_pending_prompts(cb_uid)
-        await render_sources_page(event, prof_key, int(parts[2]))
+        await render_sources_page(event, prof_key, max(0, _safe_int(parts[2] if len(parts) > 2 else None, 0) or 0))
         return
 
     if cmd == "tgt_pg":
         _clear_pending_prompts(cb_uid)
-        await render_targets_page(event, prof_key, int(parts[2]))
+        await render_targets_page(event, prof_key, max(0, _safe_int(parts[2] if len(parts) > 2 else None, 0) or 0))
         return
 
     if cmd == "scan_src":
@@ -9342,8 +9493,11 @@ async def bot_callback_handler(event):
         return
 
     if cmd in ("t_src", "q_src"):
-        cid = int(parts[2])
-        page = int(parts[3]) if len(parts) > 3 else 0
+        cid = _safe_int(parts[2] if len(parts) > 2 else None)
+        if cid is None:
+            await event.answer("⚠️ অবৈধ গ্রুপ আইডি!", alert=True)
+            return
+        page = max(0, _safe_int(parts[3] if len(parts) > 3 else None, 0) or 0)
         canon = to_canonical_id(cid)
         src_ids = profile.get("source_ids", [])
         src_titles = profile.get("source_titles", {})
@@ -9379,8 +9533,11 @@ async def bot_callback_handler(event):
         return
 
     if cmd in ("t_tgt", "q_tgt"):
-        cid = int(parts[2])
-        page = int(parts[3]) if len(parts) > 3 else 0
+        cid = _safe_int(parts[2] if len(parts) > 2 else None)
+        if cid is None:
+            await event.answer("⚠️ অবৈধ গ্রুপ আইডি!", alert=True)
+            return
+        page = max(0, _safe_int(parts[3] if len(parts) > 3 else None, 0) or 0)
         canon = to_canonical_id(cid)
         tgt_ids = profile.get("target_ids", [])
         tgt_titles = profile.get("target_titles", {})
@@ -9516,7 +9673,7 @@ async def bot_message_handler(event):
                         pass
                 except Exception as sess_err:
                     await tmp_client.disconnect()
-                    await bot_client.edit_message(event.chat_id, wait_msg.id, f"❌ সেশন যুক্ত করা যায়নি: <code>{h(sess_err)}</code>")
+                    await safe_edit_by_id(event.chat_id, wait_msg.id, f"❌ সেশন যুক্ত করা যায়নি: <code>{h(sess_err)}</code>")
                 return
 
             phone = ""
@@ -9550,7 +9707,7 @@ async def bot_message_handler(event):
                 st["delivery_note"] = delivery_note
                 st["code_len"] = code_len
                 st["digits"] = ""
-                await bot_client.edit_message(
+                await safe_edit_by_id(
                     event.chat_id,
                     wait_msg.id,
                     build_numpad_text("", phone, delivery_note, code_len=code_len),
@@ -9560,7 +9717,7 @@ async def bot_message_handler(event):
                 logger.error(f"send_code_request failed for {phone}: {e}")
                 await tmp_client.disconnect()
                 pending_logins.pop(event.sender_id, None)
-                await bot_client.edit_message(
+                await safe_edit_by_id(
                     event.chat_id,
                     wait_msg.id,
                     f"❌ কোড পাঠানো যায়নি: <code>{h(e)}</code>\n\n"
@@ -9581,33 +9738,39 @@ async def bot_message_handler(event):
                     await event.delete()
                 except Exception:
                     pass
-                tmp = st["client"]
-                try:
-                    await tmp.sign_in(phone=st["phone"], code=digits, phone_code_hash=st["hash"])
-                    await complete_inbot_login(event.sender_id, st, event.chat_id)
-                except SessionPasswordNeededError:
-                    st["step"] = "WAIT_2FA"
-                    await bot_client.send_message(
-                        event.chat_id,
-                        "🔒 আপনার অ্যাকাউন্টের <b>2FA পাসওয়ার্ড</b> লিখুন (পড়ার পর মেসেজটি ডিলিট করে দেওয়া হবে):",
-                        buttons=[[Button.inline("❌ বাতিল", b"num:cancel")]],
-                    )
-                except Exception as e:
-                    await bot_client.send_message(event.chat_id, f"❌ কোড সঠিক নয়: <code>{h(e)}</code>\nনিচের বাটনে কোডটি চাপুন।")
+                await _submit_otp_sign_in(event.sender_id, st, digits, event.chat_id, cb_event=None)
             return
 
         if st["step"] == "WAIT_2FA":
+            if st.get("verifying"):
+                return
+            st["verifying"] = True
             pw = raw_text
             try:
                 await event.delete()
             except Exception:
                 pass
-            tmp = st["client"]
+            tmp = st.get("client")
+            prof_k_2fa = st.get("prof_key", str(event.chat_id))
             try:
+                if tmp is None:
+                    pending_logins.pop(event.sender_id, None)
+                    await bot_client.send_message(
+                        event.chat_id,
+                        "⏰ লগইন সেশন পাওয়া যায়নি বা মেয়াদ শেষ হয়েছে। আবার চেষ্টা করুন।",
+                        buttons=[[Button.inline("📲 আবার চেষ্টা করুন", f"login:{prof_k_2fa}".encode())]],
+                    )
+                    return
                 await tmp.sign_in(password=pw)
                 await complete_inbot_login(event.sender_id, st, event.chat_id)
             except Exception as e:
-                await event.reply(f"❌ পাসওয়ার্ড ভুল হয়েছে: <code>{h(e)}</code>\nআবার সঠিক পাসওয়ার্ড দিন:")
+                await bot_client.send_message(
+                    event.chat_id,
+                    f"❌ পাসওয়ার্ড ভুল হয়েছে: <code>{h(e)}</code>\nআবার সঠিক পাসওয়ার্ড দিন:",
+                    buttons=[[Button.inline("❌ বাতিল", b"num:cancel")]],
+                )
+            finally:
+                st["verifying"] = False
             return
 
     # 1a. Handle active custom filter prompt (duration or blocked keywords)
@@ -9736,9 +9899,9 @@ async def bot_message_handler(event):
         wait_bkp = await event.reply("⏳ ব্যাকআপ রিস্টোর করা হচ্ছে ও অ্যাকাউন্ট কানেক্ট হচ্ছে...")
         r_res = await restore_state_from_backup(raw_payload, reconnect_accounts=True)
         if not r_res.get("ok"):
-            await bot_client.edit_message(event.chat_id, wait_bkp.id, f"❌ রিস্টোর ব্যর্থ: <code>{h(r_res.get('error', 'unknown'))}</code>")
+            await safe_edit_by_id(event.chat_id, wait_bkp.id, f"❌ রিস্টোর ব্যর্থ: <code>{h(r_res.get('error', 'unknown'))}</code>")
             return
-        await bot_client.edit_message(
+        await safe_edit_by_id(
             event.chat_id,
             wait_bkp.id,
             f"✅ <b>ব্যাকআপ সফলভাবে রিস্টোর সম্পন্ন!</b>\n\n"
@@ -9901,9 +10064,9 @@ async def bot_message_handler(event):
             bot_client, event.message, event.chat_id, "Direct Bot Upload", prof_key, send_notification=False
         )
         if res:
-            await bot_client.edit_message(event.chat_id, status_msg.id, f"✅ সফলভাবে <code>{len(res)}</code> টি টার্গেট গ্রুপে আপলোড সম্পন্ন হয়েছে!")
+            await safe_edit_by_id(event.chat_id, status_msg.id, f"✅ সফলভাবে <code>{len(res)}</code> টি টার্গেট গ্রুপে আপলোড সম্পন্ন হয়েছে!")
         else:
-            await bot_client.edit_message(event.chat_id, status_msg.id, "⚠️ ভিডিও পাঠানো সম্ভব হয়নি (টার্গেট চেক করুন বা এটি ডুপ্লিকেট হতে পারে)।")
+            await safe_edit_by_id(event.chat_id, status_msg.id, "⚠️ ভিডিও পাঠানো সম্ভব হয়নি (টার্গেট চেক করুন বা এটি ডুপ্লিকেট হতে পারে)।")
         return
 
     # 4. Pasted Group/Channel Link -> resolves (including private invite auto-join!) & adds cleanly
@@ -9950,7 +10113,7 @@ async def bot_message_handler(event):
                 save_state()
 
             await scan_account_dialogs(acc_id, force_refresh=True)
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 event.chat_id,
                 status_msg.id,
                 f"✅ <b>নতুন সোর্স গ্রুপ যুক্ত হয়েছে:</b> {h(title)} (<code>{peer_id}</code>)\n\n"
@@ -9963,7 +10126,7 @@ async def bot_message_handler(event):
             )
         except Exception as e:
             logger.error(f"Link resolve error: {e}")
-            await bot_client.edit_message(
+            await safe_edit_by_id(
                 event.chat_id,
                 status_msg.id,
                 f"❌ লিংকটি রিড করা যায়নি: <code>{h(e)}</code>",
@@ -9978,9 +10141,11 @@ async def pending_login_reaper():
         now = time.monotonic()
         for uid in list(pending_logins.keys()):
             st = pending_logins.get(uid)
+            if st and st.get("verifying"):
+                continue
             if st and (now - st.get("created_at", now) > 300):
                 try:
-                    if "client" in st:
+                    if st.get("client") is not None:
                         await st["client"].disconnect()
                 except Exception:
                     pass
