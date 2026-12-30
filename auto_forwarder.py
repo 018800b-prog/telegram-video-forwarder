@@ -7192,10 +7192,17 @@ async def create_batch_groups_for_profile(
                 created_items.append({"seq": seq_num, "id": pid, "title": title})
                 if acc_id is not None:
                     clear_account_health_issue(acc_id, "group_create_flood")
-                    if pid and acc_id in dialog_caches:
-                        ex_canons = {to_canonical_id(d.get("id", 0)) for d in dialog_caches[acc_id] if d.get("id")}
-                        if to_canonical_id(pid) not in ex_canons:
-                            dialog_caches[acc_id].insert(0, {"id": pid, "title": title, "type": "group", "unread": 0})
+                    cache_entry = dialog_caches.get(acc_id)
+                    if pid and isinstance(cache_entry, dict) and isinstance(cache_entry.get("list"), list):
+                        dlist = cache_entry["list"]
+                        canon_pid = to_canonical_id(pid)
+                        if not any(isinstance(d, dict) and to_canonical_id(d.get("id", 0)) == canon_pid for d in dlist):
+                            dlist.insert(0, {
+                                "id": int(pid),
+                                "title": title,
+                                "type": "group",
+                                "source": "userbot",
+                            })
                 done_this = True
                 break
             except FloodWaitError as fl:
