@@ -136,6 +136,15 @@ def sanitize_chat_id_value(cid: int) -> int:
         return -1004402901248
     return int(cid)
 
+def _safe_int(val, default: int | None = None) -> int | None:
+    try:
+        return int(str(val).strip())
+    except (TypeError, ValueError):
+        return default
+
+BATCH_GROUP_COUNT = 20
+BATCH_GROUP_DELAY_SEC = 1.5
+
 # ==================== STATE MANAGEMENT ====================
 
 def make_default_profile(owner_chat_id: int, account_id: int | None = None, seed_defaults: bool = False) -> dict:
@@ -200,6 +209,8 @@ def make_default_profile(owner_chat_id: int, account_id: int | None = None, seed
         "seen_fingerprints": [],
         "auto_joined_groups": [],
         "removed_banned_logs": [],
+        "batch_group_seq": 0,
+        "batch_group_prefix": "Group",
         "reupload_bytes": 0,
         "forwarded_count": 0,
         "notify_chat_id": owner_chat_id,
@@ -245,6 +256,9 @@ def _sanitize_profile_dict(pk: str, prof: dict) -> dict:
     prof.setdefault("removed_banned_logs", [])
     if not isinstance(prof["removed_banned_logs"], list):
         prof["removed_banned_logs"] = []
+    prof["batch_group_seq"] = max(0, _safe_int(prof.get("batch_group_seq", 0), 0) or 0)
+    _bgp = str(prof.get("batch_group_prefix", "Group") or "Group").strip()[:40]
+    prof["batch_group_prefix"] = _bgp or "Group"
     prof.setdefault("reupload_bytes", 0)
     prof.setdefault("forwarded_count", 0)
     prof.setdefault("notify_chat_id", int(pk) if pk.lstrip("-").isdigit() else DEFAULT_OWNER_ID)
@@ -413,7 +427,7 @@ _recent_cmd_msg_ids: dict[tuple, float] = {}
 _DEBOUNCE_HEAVY_ACTIONS = {
     "login", "qr_login", "scan_src", "scan_tgt", "src_all", "src_clr",
     "clean_ban", "clean_lt", "leave_zero", "mute_all", "xg_go", "sync",
-    "hunt", "rl_chk", "chk_restr", "drop_restr",
+    "hunt", "rl_chk", "chk_restr", "drop_restr", "mkgrp_go",
 }
 
 def _is_duplicate_callback(event, raw_data: str) -> bool:
@@ -472,6 +486,7 @@ active_user_exports: dict[str, dict] = {}
 pending_filter_inputs: dict[int, dict] = {}
 pending_backups: dict[int, dict] = {}
 active_group_clones: dict[str, dict] = {}
+active_group_creators: dict[str, dict] = {}
 
 def _clear_pending_prompts(uid: int, keep: str | None = None):
     """Clears abandoned interactive chat input prompts when switching menus."""
@@ -5963,6 +5978,9 @@ def get_main_menu_buttons(prof_key: str, is_private: bool = True):
     flt_short = get_filter_summary_badge(profile, short=True)
     flt_btn_lbl = f"🎛️ ফিল্টার ({flt_short})" if flt_short else "🎛️ ফিল্টার ও <৫০ গ্রুপ ক্লিন"
 
+    _seq_num = max(0, _safe_int(profile.get("batch_group_seq", 0), 0) or 0)
+    _nxt_start, _nxt_end = _seq_num + 1, _seq_num + BATCH_GROUP_COUNT
+
     rows.extend([
         [Button.inline(f"📥 সোর্স গ্রুপ ম্যানেজার ({len(profile.get('source_ids', []))}টি)", f"src_pg:{prof_key}:0".encode())],
         [Button.inline(f"📤 টার্গেট গ্রুপ ম্যানেজার ({len(profile.get('target_ids', []))}টি)", f"tgt_pg:{prof_key}:0".encode())],
@@ -5985,6 +6003,10 @@ def get_main_menu_buttons(prof_key: str, is_private: bool = True):
                 else "🆕 নতুন জয়েন করা গ্রুপ",
                 f"aj_pg:{prof_key}:0".encode(),
             ),
+        ],
+        [
+            Button.inline(f"🏗️ +২০টি গ্রুপ তৈরি ({_nxt_start}–{_nxt_end})", f"mkgrp_go:{prof_key}".encode()),
+            Button.inline("⚙️ গ্রুপ সেটআপ", f"mkgrp_menu:{prof_key}".encode()),
         ],
         [Button.inline("👤 ইউজার নাম আনুন", f"ue_src:{prof_key}:0".encode())],
         [Button.inline("📊 টুলস, ক্লিনআপ ও পরিসংখ্যান", f"tools:{prof_key}".encode())],
@@ -6245,7 +6267,13 @@ def build_tools_and_stats_text_and_buttons(prof_key: str) -> tuple[str, list]:
             Button.inline("🚫 প্রোটেক্টেড সোর্স বাদ দিন", f"drop_restr:{prof_key}".encode()),
             Button.inline("🧹 ব্যানড গ্রুপ চেক ও ডিলিট", f"clean_ban:{prof_key}".encode()),
         ],
-        [Button.inline("🗑️ ০-ভিডিও গ্রুপ ছাড়ুন (ক্লিনআপ)", f"leave_zero:{prof_key}".encode())],
+        [
+            Button.inline(
+                f"🏗️ +২০টি গ্রুপ তৈরি ({max(0, _safe_int(p.get('batch_group_seq', 0), 0) or 0) + 1}–{max(0, _safe_int(p.get('batch_group_seq', 0), 0) or 0) + BATCH_GROUP_COUNT})",
+                f"mkgrp_menu:{prof_key}".encode(),
+            ),
+            Button.inline("🗑️ ০-ভিডিও গ্রুপ ছাড়ুন (ক্লিনআপ)", f"leave_zero:{prof_key}".encode()),
+        ],
         [
             Button.inline("💾 ব্যাকআপ নিন", f"bkp_exp:{prof_key}".encode()),
             Button.inline("📥 ব্যাকআপ রিস্টোর", f"bkp_imp:{prof_key}".encode()),
@@ -7059,6 +7087,311 @@ async def run_keyword_search_and_forward_task(
         kw_st["running"] = False
         kw_st["task"] = None
 
+def get_active_group_creator(prof_key: str) -> dict:
+    prof_key = str(prof_key)
+    if prof_key not in active_group_creators:
+        active_group_creators[prof_key] = {
+            "running": False,
+            "should_stop": False,
+            "task": None,
+            "created": 0,
+            "start_num": 0,
+            "end_num": 0,
+        }
+    return active_group_creators[prof_key]
+
+def build_batch_group_creator_menu(prof_key: str) -> tuple[str, list]:
+    prof = get_profile(prof_key)
+    seq = max(0, _safe_int(prof.get("batch_group_seq", 0), 0) or 0)
+    prefix = str(prof.get("batch_group_prefix", "Group") or "Group").strip()[:40] or "Group"
+    next_start = seq + 1
+    next_end = seq + BATCH_GROUP_COUNT
+
+    text = (
+        "🏗️ <b>১ ক্লিকে ২০টি করে অটো গ্রুপ তৈরি</b>\n\n"
+        f"👤 <b>অ্যাকাউন্ট:</b> {get_account_badge(prof)}\n"
+        f"🔢 <b>এখন পর্যন্ত তৈরি নম্বর:</b> <code>{seq}</code> টি\n"
+        f"⏭️ <b>পরবর্তী ক্লিকে তৈরি হবে:</b> <code>{next_start}</code> থেকে <code>{next_end}</code> ({BATCH_GROUP_COUNT}টি)\n"
+        f"🏷️ <b>গ্রুপের নাম প্রিফিক্স:</b> <code>{h(prefix)}</code> "
+        f"(যেমন: <code>{h(prefix)} {next_start}</code> … <code>{h(prefix)} {next_end}</code>)\n\n"
+        "💡 <i>প্রতি ক্লিকে ২০টি করে নতুন টেলিগ্রাম সুপারগ্রুপ তৈরি হবে "
+        "(১ম ক্লিক: ১–২০, ২য় ক্লিক: ২১–৪০, ৩য় ক্লিক: ৪১–৬০…)।</i>"
+    )
+    btns = [
+        [Button.inline(f"➕ ১ ক্লিকে ২০টি তৈরি করুন ({next_start}–{next_end})", f"mkgrp_go:{prof_key}".encode())],
+        [
+            Button.inline(f"🏷️ নাম প্রিফিক্স ({prefix[:12]})", f"mkgrp_pre:{prof_key}".encode()),
+            Button.inline("♻️ ১ থেকে রিসেট করুন", f"mkgrp_rst:{prof_key}".encode()),
+        ],
+        [
+            Button.inline("🩺 গ্রুপ খোলার সমস্যা চেক", f"rl_grp:{prof_key}".encode()),
+            Button.inline("📊 টুলস মেনু", f"tools:{prof_key}".encode()),
+        ],
+        [Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
+    ]
+    return text, btns
+
+async def create_batch_groups_for_profile(
+    prof_key: str,
+    acc_id: int | None,
+    uc,
+    count: int = BATCH_GROUP_COUNT,
+    delay_sec: float | None = None,
+    progress_cb=None,
+    should_stop_fn=None,
+) -> dict:
+    """Creates `count` Telegram supergroups sequentially, persisting sequence progress cleanly."""
+    if delay_sec is None:
+        delay_sec = BATCH_GROUP_DELAY_SEC
+    prof = get_profile(prof_key)
+    count = max(1, int(count or BATCH_GROUP_COUNT))
+    start_seq = max(0, _safe_int(prof.get("batch_group_seq", 0), 0) or 0)
+    prefix = str(prof.get("batch_group_prefix", "Group") or "Group").strip()[:40] or "Group"
+    start_num = start_seq + 1
+    intended_end = start_seq + count
+
+    if uc is None:
+        return {
+            "ok": False,
+            "error": "গ্রুপ তৈরি করতে আপনার টেলিগ্রাম অ্যাকাউন্ট কানেক্ট থাকতে হবে।",
+            "start_num": start_num,
+            "intended_end": intended_end,
+            "actual_end": start_seq,
+            "created_count": 0,
+            "created": [],
+            "stopped_reason": "",
+            "flood_seconds": 0,
+            "next_start": start_num,
+            "next_end": start_seq + count,
+        }
+
+    created_items: list[dict] = []
+    stopped_reason = ""
+    flood_seconds = 0
+
+    for offset in range(count):
+        if should_stop_fn and should_stop_fn():
+            stopped_reason = "ইউজারের নির্দেশে থামানো হয়েছে"
+            break
+
+        seq_num = start_num + offset
+        title = f"{prefix} {seq_num}"[:128]
+        done_this = False
+
+        for attempt in range(2):
+            try:
+                res = await uc(functions.channels.CreateChannelRequest(
+                    title=title,
+                    about="",
+                    megagroup=True,
+                ))
+                chats = getattr(res, "chats", None) or []
+                pid = normalize_peer_id(chats[0]) if chats else 0
+                prof["batch_group_seq"] = seq_num
+                save_state()
+                created_items.append({"seq": seq_num, "id": pid, "title": title})
+                if acc_id is not None:
+                    clear_account_health_issue(acc_id, "group_create_flood")
+                    if pid and acc_id in dialog_caches:
+                        ex_canons = {to_canonical_id(d.get("id", 0)) for d in dialog_caches[acc_id] if d.get("id")}
+                        if to_canonical_id(pid) not in ex_canons:
+                            dialog_caches[acc_id].insert(0, {"id": pid, "title": title, "type": "group", "unread": 0})
+                done_this = True
+                break
+            except FloodWaitError as fl:
+                wait_s = max(1, int(getattr(fl, "seconds", 30) or 30))
+                if acc_id is not None:
+                    record_account_rate_limit(
+                        acc_id,
+                        "group_create",
+                        wait_s,
+                        "১-ক্লিকে অটো গ্রুপ তৈরি (CreateChannel)",
+                        "একটানা একাধিক গ্রুপ তৈরি করায় টেলিগ্রাম সাময়িক বিরতি দিয়েছে",
+                        detail=title,
+                    )
+                    record_account_health_issue(
+                        acc_id,
+                        "group_create_flood",
+                        "গ্রুপ খোলায় টেলিগ্রাম কুলডাউন",
+                        f"{format_duration_bn(wait_s)} অপেক্ষার পর আবার গ্রুপ তৈরি করা যাবে।",
+                        severity="warning" if wait_s <= 45 else "critical",
+                    )
+                if attempt == 0 and wait_s <= 45 and not (should_stop_fn and should_stop_fn()):
+                    if progress_cb:
+                        await progress_cb(len(created_items), count, start_num, intended_end, title, wait_s)
+                    rem = float(wait_s + 1)
+                    while rem > 0:
+                        if should_stop_fn and should_stop_fn():
+                            break
+                        step = min(1.0, rem)
+                        await asyncio.sleep(step)
+                        rem -= step
+                    if should_stop_fn and should_stop_fn():
+                        stopped_reason = "ইউজারের নির্দেশে থামানো হয়েছে"
+                        break
+                    continue
+                flood_seconds = wait_s
+                stopped_reason = f"টেলিগ্রাম রেট-লিমিট ({format_duration_bn(wait_s)} বিরতি)"
+                break
+            except tl_errors.ChannelsTooMuchError as ctm:
+                if acc_id is not None:
+                    classify_and_record_account_error(acc_id, ctm, detail=title)
+                stopped_reason = "অ্যাকাউন্টের সর্বোচ্চ গ্রুপ/চ্যানেল সীমা পূর্ণ হয়েছে"
+                break
+            except Exception as err:
+                if acc_id is not None:
+                    classify_and_record_account_error(acc_id, err, detail=title)
+                stopped_reason = f"{type(err).__name__}: {str(err)[:120]}"
+                break
+
+        if progress_cb and (done_this or stopped_reason):
+            await progress_cb(len(created_items), count, start_num, intended_end, title, 0)
+
+        if stopped_reason or not done_this:
+            break
+
+        if offset + 1 < count and delay_sec > 0:
+            rem_d = float(delay_sec)
+            while rem_d > 0:
+                if should_stop_fn and should_stop_fn():
+                    stopped_reason = "ইউজারের নির্দেশে থামানো হয়েছে"
+                    break
+                step = min(0.5, rem_d)
+                await asyncio.sleep(step)
+                rem_d -= step
+            if stopped_reason:
+                break
+
+    actual_end = max(start_seq, _safe_int(prof.get("batch_group_seq", start_seq), start_seq) or start_seq)
+    return {
+        "ok": True,
+        "start_num": start_num,
+        "intended_end": intended_end,
+        "actual_end": actual_end,
+        "created_count": len(created_items),
+        "created": created_items,
+        "stopped_reason": stopped_reason,
+        "flood_seconds": flood_seconds,
+        "next_start": actual_end + 1,
+        "next_end": actual_end + count,
+    }
+
+async def run_batch_group_create_task(prof_key: str, acc_id: int | None, reply_chat_id: int, status_msg_id: int):
+    st = get_active_group_creator(prof_key)
+    st["running"] = True
+    st["should_stop"] = False
+    st["created"] = 0
+    st["task"] = asyncio.current_task()
+
+    uc = user_clients.get(acc_id) if acc_id else None
+    last_edit = 0.0
+
+    async def _prog(done_cnt, total_cnt, s_num, e_num, cur_title, wait_sec):
+        nonlocal last_edit
+        st["created"] = done_cnt
+        now_m = time.monotonic()
+        if not wait_sec and done_cnt < total_cnt and (now_m - last_edit < 2.2) and (done_cnt % 4 != 0):
+            return
+        last_edit = now_m
+        wait_line = (
+            f"\n⏳ <i>টেলিগ্রাম সাময়িক বিরতি ({wait_sec} সে.) চলছে — শেষ হলেই বাকিগুলো তৈরি হবে...</i>"
+            if wait_sec
+            else ""
+        )
+        await safe_edit_by_id(
+            reply_chat_id,
+            status_msg_id,
+            f"🏗️ <b>অটো গ্রুপ তৈরি চলছে ({s_num}–{e_num})...</b>\n\n"
+            f"✅ <b>তৈরি হয়েছে:</b> <code>{done_cnt}/{total_cnt}</code> টি\n"
+            f"📌 <b>সর্বশেষ:</b> <code>{h(cur_title)}</code>"
+            f"{wait_line}",
+            buttons=[[Button.inline("🛑 থামান (Stop)", f"mkgrp_stp:{prof_key}".encode())]],
+        )
+
+    try:
+        if uc is None:
+            await safe_edit_by_id(
+                reply_chat_id,
+                status_msg_id,
+                "⚠️ গ্রুপ তৈরি করতে হলে আপনার টেলিগ্রাম অ্যাকাউন্ট কানেক্ট থাকতে হবে।",
+                buttons=[
+                    [Button.inline("📲 অ্যাকাউন্ট কানেক্ট করুন", f"login:{prof_key}".encode())],
+                    [Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
+                ],
+                fallback_send=True,
+            )
+            return
+
+        prof = get_profile(prof_key)
+        cur_seq = max(0, _safe_int(prof.get("batch_group_seq", 0), 0) or 0)
+        st["start_num"] = cur_seq + 1
+        st["end_num"] = cur_seq + BATCH_GROUP_COUNT
+
+        res = await create_batch_groups_for_profile(
+            prof_key,
+            acc_id,
+            uc,
+            count=BATCH_GROUP_COUNT,
+            progress_cb=_prog,
+            should_stop_fn=lambda: bool(st.get("should_stop")),
+        )
+        nxt_s, nxt_e = res["next_start"], res["next_end"]
+        c_list = res.get("created") or []
+        preview = "\n".join(f"• ✅ <b>{h(item['title'])}</b>" for item in c_list[:20])
+
+        if res.get("stopped_reason"):
+            hdr = "⚠️ <b>গ্রুপ তৈরি আংশিক সম্পন্ন হয়েছে</b>" if c_list else "❌ <b>গ্রুপ তৈরি করা যায়নি</b>"
+            range_txt = f"<code>{res['start_num']}</code> থেকে <code>{res['actual_end']}</code> পর্যন্ত ({len(c_list)}টি)" if c_list else "০টি"
+            body = (
+                f"{hdr}\n\n"
+                f"✅ <b>তৈরি:</b> {range_txt}\n"
+                f"📌 <b>কারণ:</b> <code>{h(res['stopped_reason'])}</code>\n"
+                f"⏭️ <b>পরবর্তী ধাপ:</b> <code>{nxt_s}</code> থেকে <code>{nxt_e}</code>"
+                + (f"\n\n{preview}" if preview else "")
+            )
+        else:
+            body = (
+                f"✅ <b>সফলভাবে {len(c_list)}টি গ্রুপ তৈরি সম্পন্ন!</b>\n\n"
+                f"🔢 <b>তৈরিকৃত ধাপ:</b> <code>{res['start_num']}</code> থেকে <code>{res['actual_end']}</code>\n"
+                f"📊 <b>মোট তৈরি নম্বর:</b> <code>{res['actual_end']}</code> টি\n"
+                f"⏭️ <b>পরবর্তী ক্লিকে হবে:</b> <code>{nxt_s}</code> থেকে <code>{nxt_e}</code>\n\n"
+                f"{preview}"
+            )
+
+        btns = [
+            [Button.inline(f"➕ পরবর্তী ২০টি তৈরি করুন ({nxt_s}–{nxt_e})", f"mkgrp_go:{prof_key}".encode())],
+        ]
+        if res.get("stopped_reason"):
+            btns.append([
+                Button.inline("⏳ রেট-লিমিট ও কারণ দেখুন", f"rl:{prof_key}".encode()),
+                Button.inline("🩺 গ্রুপ খোলার সমস্যা চেক", f"rl_grp:{prof_key}".encode()),
+            ])
+        btns.append([
+            Button.inline("📥 সোর্স তালিকায় দেখুন", f"src_pg:{prof_key}:0".encode()),
+            Button.inline("⚙️ নাম/রিসেট সেটআপ", f"mkgrp_menu:{prof_key}".encode()),
+        ])
+        btns.append([Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())])
+        await safe_edit_by_id(reply_chat_id, status_msg_id, body, buttons=btns, fallback_send=True)
+    except asyncio.CancelledError:
+        prof = get_profile(prof_key)
+        cur_seq = max(0, _safe_int(prof.get("batch_group_seq", 0), 0) or 0)
+        nxt_s, nxt_e = cur_seq + 1, cur_seq + BATCH_GROUP_COUNT
+        await safe_edit_by_id(
+            reply_chat_id,
+            status_msg_id,
+            f"🛑 <b>গ্রুপ তৈরি থামানো হয়েছে।</b>\n\n"
+            f"🔢 বর্তমান সংরক্ষিত নম্বর: <code>{cur_seq}</code>\n"
+            f"⏭️ পরবর্তী ক্লিকে তৈরি হবে: <code>{nxt_s}</code> থেকে <code>{nxt_e}</code>",
+            buttons=[
+                [Button.inline(f"➕ পরবর্তী ২০টি তৈরি করুন ({nxt_s}–{nxt_e})", f"mkgrp_go:{prof_key}".encode())],
+                [Button.inline("🔙 মূল ড্যাশবোর্ড", f"home:{prof_key}".encode())],
+            ],
+            fallback_send=True,
+        )
+    finally:
+        st["running"] = False
+        st["task"] = None
+
 def get_active_group_clone(prof_key: str) -> dict:
     prof_key = str(prof_key)
     if prof_key not in active_group_clones:
@@ -7531,12 +7864,6 @@ async def render_auto_joined_page(event, prof_key: str, page: int = 0, toast: st
     await safe_edit_message(event, txt, buttons=btns)
 
 # ==================== FAST PAGE RENDERERS ====================
-
-def _safe_int(val, default: int | None = None) -> int | None:
-    try:
-        return int(str(val).strip())
-    except (TypeError, ValueError):
-        return default
 
 def _truncate_html_message(text: str, limit: int = 4050) -> str:
     s = str(text or "")
@@ -8884,6 +9211,73 @@ async def bot_callback_handler(event):
         await safe_edit_message(event, txt, buttons=btns)
         return
 
+    if cmd == "mkgrp_menu":
+        _clear_pending_prompts(cb_uid)
+        await event.answer()
+        txt, btns = build_batch_group_creator_menu(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "mkgrp_pre":
+        _clear_pending_prompts(cb_uid, keep="filter")
+        pending_filter_inputs[cb_uid] = {"prof_key": prof_key, "mode": "grp_prefix", "created_at": time.monotonic()}
+        cur_pre = str(profile.get("batch_group_prefix", "Group") or "Group")
+        await event.answer()
+        await safe_edit_message(
+            event,
+            "🏷️ <b>অটো গ্রুপের নাম প্রিফিক্স সেট করুন</b>\n\n"
+            f"বর্তমান প্রিফিক্স: <code>{h(cur_pre)}</code>\n"
+            "এখন চ্যাটে নতুন নাম লিখে পাঠান (যেমন: <code>Video Hub</code> বা <code>Group</code>)।\n"
+            "বট প্রতিটির শেষে ক্রমিক নম্বর যোগ করবে (যেমন: <code>Video Hub 1</code> … <code>Video Hub 20</code>):",
+            buttons=[[Button.inline("❌ বাতিল করুন", f"mkgrp_menu:{prof_key}".encode())]],
+        )
+        return
+
+    if cmd == "mkgrp_rst":
+        st_mc = get_active_group_creator(prof_key)
+        if st_mc.get("running"):
+            await event.answer("⚠️ এখন গ্রুপ তৈরি চলছে! শেষ হলে রিসেট করুন।", alert=True)
+            return
+        profile["batch_group_seq"] = 0
+        save_state()
+        await event.answer("♻️ নম্বর ১ থেকে শুরু করার জন্য রিসেট করা হয়েছে!", alert=False)
+        txt, btns = build_batch_group_creator_menu(prof_key)
+        await safe_edit_message(event, txt, buttons=btns)
+        return
+
+    if cmd == "mkgrp_stp":
+        st_mc = get_active_group_creator(prof_key)
+        st_mc["should_stop"] = True
+        t_mc = st_mc.get("task")
+        if t_mc and not t_mc.done():
+            t_mc.cancel()
+        await event.answer("🛑 গ্রুপ তৈরি থামানো হচ্ছে...", alert=False)
+        return
+
+    if cmd == "mkgrp_go":
+        _clear_pending_prompts(cb_uid)
+        st_mc = get_active_group_creator(prof_key)
+        if st_mc.get("running") and st_mc.get("task") and not st_mc["task"].done():
+            await event.answer("⚠️ ইতিমধ্যেই ২০টি গ্রুপ তৈরি চলছে, অনুগ্রহ করে অপেক্ষা করুন!", alert=True)
+            return
+        acc_id = profile.get("active_account_id")
+        if not acc_id or acc_id not in user_clients:
+            await event.answer("⚠️ গ্রুপ তৈরি করতে আগে টেলিগ্রাম অ্যাকাউন্ট কানেক্ট করুন!", alert=True)
+            return
+        cur_seq = max(0, _safe_int(profile.get("batch_group_seq", 0), 0) or 0)
+        s_num, e_num = cur_seq + 1, cur_seq + BATCH_GROUP_COUNT
+        await event.answer(f"🏗️ {s_num} থেকে {e_num} পর্যন্ত ২০টি গ্রুপ তৈরি শুরু হচ্ছে...", alert=False)
+        status_msg = await safe_edit_message(
+            event,
+            f"🏗️ <b>অটো গ্রুপ তৈরি শুরু হচ্ছে ({s_num}–{e_num})...</b>\n\n⏳ অনুগ্রহ করে অপেক্ষা করুন (রেট-লিমিট এড়াতে প্রতি গ্রুপে ছোট বিরতি থাকবে)...",
+            buttons=[[Button.inline("🛑 থামান (Stop)", f"mkgrp_stp:{prof_key}".encode())]],
+        )
+        msg_id = status_msg.id if status_msg else event.message_id
+        st_mc["task"] = asyncio.create_task(
+            run_batch_group_create_task(prof_key, acc_id, event.chat_id, msg_id)
+        )
+        return
+
     if cmd == "aud_src":
         _clear_pending_prompts(cb_uid)
         if prof_key in active_bulk_tools:
@@ -9780,8 +10174,23 @@ async def bot_message_handler(event):
         f_pk = fi["prof_key"]
         if raw_text == "❌ বাতিল করুন":
             pending_filter_inputs.pop(hunt_sender_key, None)
+            if fi.get("mode") == "grp_prefix":
+                txt, btns = build_batch_group_creator_menu(f_pk)
+                await event.reply("❌ নাম পরিবর্তন বাতিল হয়েছে।\n\n" + txt, buttons=btns)
+                return
             txt, btns = build_filter_menu_text_and_buttons(f_pk)
             await event.reply("❌ কাস্টম ইনপুট বাতিল হয়েছে।\n\n" + txt, buttons=btns)
+            return
+        if fi.get("mode") == "grp_prefix":
+            pending_filter_inputs.pop(hunt_sender_key, None)
+            new_pre = re.sub(r"[\r\n\t]+", " ", raw_text).strip()[:40]
+            if not new_pre:
+                new_pre = "Group"
+            g_prof = get_profile(f_pk)
+            g_prof["batch_group_prefix"] = new_pre
+            save_state()
+            txt, btns = build_batch_group_creator_menu(f_pk)
+            await event.reply(f"✅ <b>গ্রুপ নাম প্রিফিক্স সেট হয়েছে:</b> <code>{h(new_pre)}</code>\n\n{txt}", buttons=btns)
             return
         if fi.get("mode") == "wm":
             pending_filter_inputs.pop(hunt_sender_key, None)
