@@ -211,6 +211,7 @@ def make_default_profile(owner_chat_id: int, account_id: int | None = None, seed
         "removed_banned_logs": [],
         "batch_group_seq": 0,
         "batch_group_prefix": "Group",
+        "account_configs": {},
         "reupload_bytes": 0,
         "forwarded_count": 0,
         "notify_chat_id": owner_chat_id,
@@ -259,6 +260,21 @@ def _sanitize_profile_dict(pk: str, prof: dict) -> dict:
     prof["batch_group_seq"] = max(0, _safe_int(prof.get("batch_group_seq", 0), 0) or 0)
     _bgp = str(prof.get("batch_group_prefix", "Group") or "Group").strip()[:40]
     prof["batch_group_prefix"] = _bgp or "Group"
+    prof.setdefault("account_configs", {})
+    if not isinstance(prof["account_configs"], dict):
+        prof["account_configs"] = {}
+    else:
+        clean_acfs = {}
+        for ak, av in prof["account_configs"].items():
+            if isinstance(av, dict):
+                clean_acfs[str(ak)] = {
+                    "source_ids": list(av.get("source_ids", [])),
+                    "source_titles": dict(av.get("source_titles", {})),
+                    "target_ids": [sanitize_chat_id_value(x) for x in av.get("target_ids", [])],
+                    "target_titles": dict(av.get("target_titles", {})),
+                    "auto_joined_groups": list(av.get("auto_joined_groups", [])) if isinstance(av.get("auto_joined_groups"), list) else [],
+                }
+        prof["account_configs"] = clean_acfs
     prof.setdefault("reupload_bytes", 0)
     prof.setdefault("forwarded_count", 0)
     prof.setdefault("notify_chat_id", int(pk) if pk.lstrip("-").isdigit() else DEFAULT_OWNER_ID)
@@ -269,7 +285,74 @@ def _sanitize_profile_dict(pk: str, prof: dict) -> dict:
         if stid not in clean_tgts:
             clean_tgts.append(stid)
     prof["target_ids"] = clean_tgts
+    if prof.get("active_account_id") and str(prof["active_account_id"]) not in prof["account_configs"]:
+        sync_active_to_account_config(prof)
     return prof
+
+def sync_active_to_account_config(profile: dict):
+    """Persists active_account_id's current source/target routing snapshot inside profile['account_configs']."""
+    acc_id = profile.get("active_account_id")
+    if not acc_id:
+        return
+    acfs = profile.setdefault("account_configs", {})
+    if not isinstance(acfs, dict):
+        acfs = {}
+        profile["account_configs"] = acfs
+    acfs[str(acc_id)] = {
+        "source_ids": list(profile.get("source_ids", [])),
+        "source_titles": dict(profile.get("source_titles", {})),
+        "target_ids": list(profile.get("target_ids", [])),
+        "target_titles": dict(profile.get("target_titles", {})),
+        "auto_joined_groups": list(profile.get("auto_joined_groups", [])),
+    }
+
+def switch_profile_account(profile: dict, new_acc_id: int):
+    """Switches active_account_id cleanly while preserving per-account sources & targets."""
+    new_acc_id = int(new_acc_id)
+    old_acc = profile.get("active_account_id")
+    if old_acc is not None and int(old_acc) == new_acc_id:
+        sync_active_to_account_config(profile)
+        return
+    if old_acc is not None:
+        sync_active_to_account_config(profile)
+    acfs = profile.setdefault("account_configs", {})
+    saved = acfs.get(str(new_acc_id)) if isinstance(acfs, dict) else None
+    profile["active_account_id"] = new_acc_id
+    if isinstance(saved, dict):
+        profile["source_ids"] = list(saved.get("source_ids", []))
+        profile["source_titles"] = dict(saved.get("source_titles", {}))
+        profile["target_ids"] = list(saved.get("target_ids", []))
+        profile["target_titles"] = dict(saved.get("target_titles", {}))
+        profile["auto_joined_groups"] = list(saved.get("auto_joined_groups", []))
+    elif old_acc is not None:
+        profile["source_ids"] = []
+        profile["source_titles"] = {}
+        profile["target_ids"] = []
+        profile["target_titles"] = {}
+        profile["auto_joined_groups"] = []
+    sync_active_to_account_config(profile)
+
+def get_profile_account_routing(profile: dict, account_uid: int | None) -> dict | None:
+    """Returns per-account source/target routing dict whether currently selected in UI or running in background."""
+    if account_uid is not None and profile.get("active_account_id") == account_uid:
+        return {
+            "source_ids": list(profile.get("source_ids", [])),
+            "source_titles": dict(profile.get("source_titles", {})),
+            "target_ids": list(profile.get("target_ids", [])),
+            "target_titles": dict(profile.get("target_titles", {})),
+        }
+    if account_uid is not None:
+        acfs = profile.get("account_configs")
+        if isinstance(acfs, dict):
+            cfg = acfs.get(str(account_uid))
+            if isinstance(cfg, dict):
+                return {
+                    "source_ids": list(cfg.get("source_ids", [])),
+                    "source_titles": dict(cfg.get("source_titles", {})),
+                    "target_ids": list(cfg.get("target_ids", [])),
+                    "target_titles": dict(cfg.get("target_titles", {})),
+                }
+    return None
 
 def decode_backup_payload(raw_data: bytes | str) -> dict | None:
     """Decodes either raw UTF-8 JSON backup bytes/str or a TFB1:<base64-zlib> portable token."""
@@ -356,6 +439,9 @@ def load_state() -> dict:
 def save_state():
     """Atomic state persistence prevents corruption on crash"""
     try:
+        for _p in app_state.get("profiles", {}).values():
+            if isinstance(_p, dict):
+                sync_active_to_account_config(_p)
         tmp_path = STATE_FILE.with_suffix(".json.tmp")
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(app_state, f, ensure_ascii=False, indent=2)
@@ -1332,7 +1418,10 @@ async def wait_out_flood(
             unlock_dt = datetime.fromtimestamp(target_ts, tz=BST_TZ).strftime("%I:%M %p")
             mins, secs = divmod(rem, 60)
             dur_txt = f"{mins} মিনিট {secs} সেকেন্ড" if mins else f"{secs} সেকেন্ড"
-            btns = [[Button.inline("🛑 সিঙ্ক বন্ধ করুন (Stop)", f"stop:{prof_key}".encode())]]
+            stop_cb = f"stop:{prof_key}:{acc_id}".encode("utf-8") if (prof_key and acc_id is not None) else f"stop:{prof_key}".encode("utf-8")
+            if len(stop_cb) > 64:
+                stop_cb = f"stop:{prof_key}".encode("utf-8")
+            btns = [[Button.inline("🛑 সিঙ্ক বন্ধ করুন (Stop)", stop_cb)]]
             if prof_key:
                 btns.append([Button.inline("👤 অন্য অ্যাকাউন্ট দিয়ে চালাতে চাপুন", f"acc:{prof_key}".encode())])
             try:
@@ -1353,10 +1442,14 @@ async def wait_out_flood(
 
         await asyncio.sleep(min(2.0, max(0.2, target_ts - time.time())))
 
-def get_active_sync(prof_key: str) -> dict:
+def make_sync_key(prof_key: str, acc_id: int | None = None) -> str:
     prof_key = str(prof_key)
-    if prof_key not in active_syncs:
-        active_syncs[prof_key] = {
+    return f"{prof_key}:{acc_id}" if acc_id is not None else prof_key
+
+def get_active_sync(prof_key: str, acc_id: int | None = None) -> dict:
+    sync_key = make_sync_key(prof_key, acc_id)
+    if sync_key not in active_syncs:
+        active_syncs[sync_key] = {
             "running": False,
             "should_stop": False,
             "copied": 0,
@@ -1364,26 +1457,47 @@ def get_active_sync(prof_key: str) -> dict:
             "task": None,
             "chat_id": None,
             "msg_id": None,
+            "prof_key": str(prof_key),
+            "acc_id": acc_id,
         }
-    return active_syncs[prof_key]
+    return active_syncs[sync_key]
 
-def trigger_sync_stop(prof_key: str, sender_id: int | None = None, chat_id: int | None = None) -> tuple[bool, str]:
-    """Immediately signals and cancels an active bulk sync task for prof_key or matching user/chat."""
-    candidates = [str(prof_key)]
-    if sender_id is not None:
+def list_running_syncs_for_profile(prof_key: str) -> list[tuple[str, dict]]:
+    pk_str = str(prof_key)
+    prefix = f"{pk_str}:"
+    return [
+        (k, st)
+        for k, st in list(active_syncs.items())
+        if st.get("running") and (k == pk_str or k.startswith(prefix))
+    ]
+
+def trigger_sync_stop(prof_key: str, sender_id: int | None = None, chat_id: int | None = None, target_acc_id: int | None = None) -> tuple[bool, str]:
+    """Immediately signals and cancels an active bulk sync task for prof_key (and optional target_acc_id)."""
+    candidates: list[str] = []
+    if target_acc_id is not None:
+        candidates.append(make_sync_key(prof_key, target_acc_id))
+    for k, _ in list_running_syncs_for_profile(prof_key):
+        if k not in candidates:
+            candidates.append(k)
+    if str(prof_key) not in candidates:
+        candidates.append(str(prof_key))
+    if sender_id is not None and str(sender_id) not in candidates:
         candidates.append(str(sender_id))
-    if chat_id is not None:
+    if chat_id is not None and str(chat_id) not in candidates:
         candidates.append(str(chat_id))
     for k, st in list(active_syncs.items()):
         if st.get("running") and k not in candidates:
             candidates.append(k)
 
+    stopped_any = False
+    matched_prof = str(prof_key)
     for k in candidates:
         st = active_syncs.get(k)
         if not st or not st.get("running"):
             continue
-        if k != str(prof_key) and sender_id is not None:
-            prof = app_state.get("profiles", {}).get(k, {})
+        st_pk = str(st.get("prof_key") or k.split(":", 1)[0])
+        if k != str(prof_key) and not k.startswith(f"{prof_key}:") and sender_id is not None:
+            prof = app_state.get("profiles", {}).get(st_pk, {})
             if str(prof.get("active_account_id")) != str(sender_id) and str(st.get("chat_id")) != str(chat_id):
                 continue
         st["should_stop"] = True
@@ -1391,8 +1505,11 @@ def trigger_sync_stop(prof_key: str, sender_id: int | None = None, chat_id: int 
         if task and not task.done():
             task.cancel()
         logger.info(f"🛑 Stop triggered immediately for profile [{k}] (by {sender_id})")
-        return True, k
-    return False, str(prof_key)
+        matched_prof = st_pk
+        stopped_any = True
+        if target_acc_id is not None or k == str(prof_key):
+            return True, matched_prof
+    return stopped_any, matched_prof
 
 # ==================== MEDIA FILTER & FINGERPRINT ====================
 
@@ -1622,6 +1739,13 @@ def is_eligible_media(message, profile: dict) -> bool:
                 or src_titles.get(str(canon_cid), "")
                 or src_titles.get(f"-100{canon_cid}", "")
             )
+            if not src_title_hint:
+                for _cfg in (profile.get("account_configs") or {}).values():
+                    if isinstance(_cfg, dict):
+                        _ct = _cfg.get("source_titles") or {}
+                        src_title_hint = _ct.get(str(cid), "") or _ct.get(str(canon_cid), "") or _ct.get(f"-100{canon_cid}", "")
+                        if src_title_hint:
+                            break
             if not message_matches_any_keyword(message, req_kws, extra_text=src_title_hint):
                 return False
 
@@ -2000,25 +2124,31 @@ async def purge_banned_chat_from_state(
         prof = app_state["profiles"].get(pk)
         if not prof or not prof.get("auto_remove_banned", True):
             continue
-        if acc_id and prof.get("active_account_id") and prof.get("active_account_id") != acc_id:
-            continue
+        is_bg_acc = bool(acc_id and prof.get("active_account_id") and prof.get("active_account_id") != acc_id)
+        if is_bg_acc:
+            bg_cfg = (prof.get("account_configs") or {}).get(str(acc_id))
+            if not isinstance(bg_cfg, dict):
+                continue
+            target_scope = bg_cfg
+        else:
+            target_scope = prof
 
         hit_title = None
         new_srcs = []
-        for sid in prof.get("source_ids", []):
+        for sid in target_scope.get("source_ids", []):
             if to_canonical_id(sid) == canon:
-                hit_title = hit_title or prof.get("source_titles", {}).pop(str(sid), None)
+                hit_title = hit_title or target_scope.get("source_titles", {}).pop(str(sid), None)
             else:
                 new_srcs.append(sid)
 
         new_tgts = []
-        for tid in prof.get("target_ids", []):
+        for tid in target_scope.get("target_ids", []):
             if to_canonical_id(tid) == canon:
-                hit_title = hit_title or prof.get("target_titles", {}).pop(str(tid), None)
+                hit_title = hit_title or target_scope.get("target_titles", {}).pop(str(tid), None)
             else:
                 new_tgts.append(tid)
 
-        old_aj = prof.get("auto_joined_groups", []) or []
+        old_aj = target_scope.get("auto_joined_groups", []) or []
         new_aj = []
         for aj in old_aj:
             if to_canonical_id(aj.get("id", 0)) == canon:
@@ -2027,14 +2157,14 @@ async def purge_banned_chat_from_state(
                 new_aj.append(aj)
 
         removed_any = (
-            len(new_srcs) != len(prof.get("source_ids", []))
-            or len(new_tgts) != len(prof.get("target_ids", []))
+            len(new_srcs) != len(target_scope.get("source_ids", []))
+            or len(new_tgts) != len(target_scope.get("target_ids", []))
             or len(new_aj) != len(old_aj)
         )
         if removed_any:
-            prof["source_ids"] = new_srcs
-            prof["target_ids"] = new_tgts
-            prof["auto_joined_groups"] = new_aj
+            target_scope["source_ids"] = new_srcs
+            target_scope["target_ids"] = new_tgts
+            target_scope["auto_joined_groups"] = new_aj
             disp_t = hit_title or str(chat_id)
             removed_titles.append(disp_t)
             logs = prof.setdefault("removed_banned_logs", [])
@@ -2920,11 +3050,20 @@ async def distribute_video(
             return []
 
     src_canon = to_canonical_id(source_chat_id)
-    raw_targets = target_ids_override if target_ids_override is not None else profile.get("target_ids", [])
+    src_uid = _resolve_client_uid(source_client)
+    eff_acc_id = src_uid if src_uid is not None else profile.get("active_account_id")
+    acc_routing = get_profile_account_routing(profile, eff_acc_id)
+    tgt_title_map = acc_routing["target_titles"] if acc_routing else (profile.get("target_titles", {}) or {})
+    if target_ids_override is not None:
+        raw_targets = target_ids_override
+    elif acc_routing is not None:
+        raw_targets = acc_routing.get("target_ids", [])
+    else:
+        raw_targets = profile.get("target_ids", [])
     target_ids = [tid for tid in raw_targets if to_canonical_id(tid) != src_canon]
 
     if not target_ids:
-        logger.warning(f"[{prof_key}] No valid target groups configured (or all match source)!")
+        logger.warning(f"[{prof_key}] (acc={eff_acc_id}) No valid target groups configured (or all match source)!")
         _cleanup_payload(preloaded)
         return []
 
@@ -2934,8 +3073,12 @@ async def distribute_video(
         watermark=profile.get("caption_watermark", ""),
     )
 
-    acc_id = profile.get("active_account_id")
-    primary_client = user_clients.get(acc_id) if (acc_id and acc_id in user_clients) else source_client
+    acc_id = eff_acc_id
+    primary_client = (
+        source_client
+        if (source_client is not None and source_client is not bot_client)
+        else (user_clients.get(acc_id) if (acc_id and acc_id in user_clients) else source_client)
+    )
     file_size = getattr(message.file, "size", 0) if message.file else 0
 
     _, (src_w, src_h) = build_video_attributes(message, None)
@@ -2973,7 +3116,7 @@ async def distribute_video(
 
     async def send_to_single_target(tgt_id: int, allow_cloud_probe: bool = True) -> str | None:
         nonlocal reusable_cloud_media, reusable_cloud_client
-        target_title = profile.get("target_titles", {}).get(str(tgt_id), str(tgt_id))
+        target_title = tgt_title_map.get(str(tgt_id), str(tgt_id))
 
         for u_client, u_key in get_candidates(tgt_id):
             if is_target_write_cooled_down(u_key, tgt_id):
@@ -3127,15 +3270,15 @@ async def distribute_video(
             except (ChatWriteForbiddenError, ChannelPrivateError, PeerIdInvalidError, tl_errors.UserBannedInChannelError) as perm_err:
                 mark_target_write_cooldown(u_key, tgt_id, 600)
                 logger.warning(f"{u_key} cannot write to {target_title} ({type(perm_err).__name__}), cooling down target...")
-                if profile.get("auto_remove_banned", True) and u_client is user_clients.get(profile.get("active_account_id")) and is_banned_or_dead_error(perm_err, for_target=True):
-                    await probe_and_cleanup_if_banned(u_client, tgt_id, acc_id=profile.get("active_account_id"), prof_key=prof_key)
+                if profile.get("auto_remove_banned", True) and u_client is primary_client and acc_id and is_banned_or_dead_error(perm_err, for_target=True):
+                    await probe_and_cleanup_if_banned(u_client, tgt_id, acc_id=acc_id, prof_key=prof_key)
                 continue
             except Exception as up_err:
                 if "banned from sending" in str(up_err).lower() or "write" in str(up_err).lower():
                     mark_target_write_cooldown(u_key, tgt_id, 600)
                 classify_and_record_account_error(_resolve_client_uid(u_client), up_err, detail=target_title)
-                if profile.get("auto_remove_banned", True) and u_client is user_clients.get(profile.get("active_account_id")) and is_banned_or_dead_error(up_err, for_target=True):
-                    await probe_and_cleanup_if_banned(u_client, tgt_id, acc_id=profile.get("active_account_id"), prof_key=prof_key)
+                if profile.get("auto_remove_banned", True) and u_client is primary_client and acc_id and is_banned_or_dead_error(up_err, for_target=True):
+                    await probe_and_cleanup_if_banned(u_client, tgt_id, acc_id=acc_id, prof_key=prof_key)
                 logger.error(f"Fallback upload error to {target_title} on {u_key}: {up_err}")
         return None
 
@@ -3206,36 +3349,81 @@ async def distribute_video(
 # ==================== ASYNC VIDEO QUEUE WORKER ====================
 
 video_queue: asyncio.Queue = asyncio.Queue()
+account_video_queues: dict[int, asyncio.Queue] = {}
+account_video_workers: dict[int, asyncio.Task] = {}
+
+async def _run_account_video_worker(acc_uid: int, aq: asyncio.Queue):
+    logger.info(f"🎬 Video forward worker online for account {acc_uid}.")
+    while True:
+        try:
+            item = await aq.get()
+            try:
+                if item is None:
+                    break
+                src_client, msg, chat_id, s_title, prof_key = item
+                try:
+                    await distribute_video(src_client, msg, chat_id, s_title, prof_key, send_notification=True)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.error(f"Worker error in video forwarding (acc={acc_uid}): {e}")
+            finally:
+                aq.task_done()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error(f"Video worker loop error (acc={acc_uid}): {e}")
+            await asyncio.sleep(1)
+
+def _dispatch_video_item(item):
+    src_client = item[0]
+    acc_uid = _resolve_client_uid(src_client) or 0
+    aq = account_video_queues.get(acc_uid)
+    if aq is None:
+        aq = asyncio.Queue()
+        account_video_queues[acc_uid] = aq
+    worker = account_video_workers.get(acc_uid)
+    if worker is None or worker.done():
+        account_video_workers[acc_uid] = asyncio.create_task(_run_account_video_worker(acc_uid, aq))
+    aq.put_nowait(item)
 
 async def video_forward_worker():
-    logger.info("🎬 Video forward queue worker online.")
+    logger.info("🎬 Video forward queue dispatcher online (multi-account parallel mode).")
     while True:
         try:
             item = await video_queue.get()
-            if item is None:
-                break
-            src_client, msg, chat_id, s_title, prof_key = item
             try:
-                await distribute_video(src_client, msg, chat_id, s_title, prof_key, send_notification=True)
+                if item is None:
+                    for aq in list(account_video_queues.values()):
+                        aq.put_nowait(None)
+                    break
+                _dispatch_video_item(item)
             finally:
                 video_queue.task_done()
+        except asyncio.CancelledError:
+            break
         except Exception as e:
-            logger.error(f"Worker error in video forwarding: {e}")
+            logger.error(f"Worker error in video dispatcher: {e}")
             await asyncio.sleep(1)
 
 def enqueue_incoming_video(src_client: TelegramClient, message, chat_id: int, source_title: str, prof_key: str):
     canon = to_canonical_id(chat_id)
-    dedup_key = (prof_key, canon, message.id)
+    acc_uid = _resolve_client_uid(src_client) or 0
+    dedup_key = (prof_key, acc_uid, canon, message.id)
+    bot_shared_key = (prof_key, canon, message.id)
     now = time.monotonic()
 
-    if len(recent_dispatched) > 500:
+    if len(recent_dispatched) > 1000:
         cutoff = now - 120
         for k in [k for k, t in recent_dispatched.items() if t < cutoff]:
             recent_dispatched.pop(k, None)
 
+    if acc_uid == 0 and bot_shared_key in recent_dispatched and (now - recent_dispatched[bot_shared_key] < 60):
+        return
     if dedup_key in recent_dispatched and (now - recent_dispatched[dedup_key] < 60):
         return
     recent_dispatched[dedup_key] = now
+    recent_dispatched[bot_shared_key] = now
     video_queue.put_nowait((src_client, message, chat_id, source_title, prof_key))
 
 # ==================== SOURCE AUTO LINK-JOINER (>50 VIDEOS) ====================
@@ -3293,12 +3481,22 @@ def record_auto_joined_group(
         "joined_at": now_bst_str(),
         "joined_ts": time.time(),
     }
-    existing = prof.setdefault("auto_joined_groups", [])
     canon_pid = to_canonical_id(peer_id)
-    prof["auto_joined_groups"] = [
-        entry,
-        *[x for x in existing if to_canonical_id(x.get("id", 0)) != canon_pid],
-    ][:200]
+    is_bg_acc = bool(acc_id is not None and prof.get("active_account_id") and int(prof["active_account_id"]) != int(acc_id))
+    if is_bg_acc:
+        acfs = prof.setdefault("account_configs", {})
+        cfg = acfs.setdefault(str(acc_id), {"source_ids": [], "source_titles": {}, "target_ids": [], "target_titles": {}, "auto_joined_groups": []})
+        existing_c = cfg.setdefault("auto_joined_groups", [])
+        cfg["auto_joined_groups"] = [
+            entry,
+            *[x for x in existing_c if to_canonical_id(x.get("id", 0)) != canon_pid],
+        ][:200]
+    else:
+        existing = prof.setdefault("auto_joined_groups", [])
+        prof["auto_joined_groups"] = [
+            entry,
+            *[x for x in existing if to_canonical_id(x.get("id", 0)) != canon_pid],
+        ][:200]
     save_state()
 
     if acc_id and acc_id in dialog_caches and isinstance(dialog_caches[acc_id].get("list"), list):
@@ -3362,8 +3560,6 @@ async def process_auto_join_candidate(
     prof = get_profile(prof_key)
     if not prof.get("auto_join_links", True):
         return {"status": "disabled"}
-    if prof.get("active_account_id") != acc_id:
-        return {"status": "account_switched"}
 
     is_invite = canon_key.startswith("inv:")
     cd_scope = "invite" if is_invite else "public"
@@ -3503,25 +3699,60 @@ async def process_auto_join_candidate(
         if freshly_joined and ent is not None and not kept_joined:
             await leave_chat_verified(uc, ent, acc_id=acc_id, label=disp_url)
 
+account_auto_join_queues: dict[int, asyncio.Queue] = {}
+account_auto_join_workers: dict[int, asyncio.Task] = {}
+
+async def _run_account_auto_join_worker(acc_uid: int, aq: asyncio.Queue):
+    logger.info(f"🔗 Auto source link-joiner worker online for account {acc_uid}.")
+    while True:
+        try:
+            item = await aq.get()
+            try:
+                if item is None:
+                    break
+                src_client, acc_id, prof_key, canon_key, disp_url, source_title, src_chat_id = item
+                try:
+                    await process_auto_join_candidate(
+                        src_client, acc_id, prof_key, canon_key, disp_url, source_title, src_chat_id=src_chat_id
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.warning(f"AutoJoin candidate error (acc={acc_uid}, {disp_url}): {e}")
+            finally:
+                aq.task_done()
+            await asyncio.sleep(2.2)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error(f"Worker error in auto_join_worker (acc={acc_uid}): {e}")
+            await asyncio.sleep(2)
+
 async def auto_join_worker():
-    logger.info("🔗 Auto source link-joiner worker online.")
+    logger.info("🔗 Auto source link-joiner dispatcher online (multi-account parallel mode).")
     while True:
         try:
             item = await auto_join_queue.get()
-            if item is None:
-                break
-            src_client, acc_id, prof_key, canon_key, disp_url, source_title, src_chat_id = item
             try:
-                await process_auto_join_candidate(
-                    src_client, acc_id, prof_key, canon_key, disp_url, source_title, src_chat_id=src_chat_id
-                )
-            except Exception as e:
-                logger.warning(f"AutoJoin candidate error ({disp_url}): {e}")
+                if item is None:
+                    for aq in list(account_auto_join_queues.values()):
+                        aq.put_nowait(None)
+                    break
+                acc_uid = int(item[1] or 0)
+                aq = account_auto_join_queues.get(acc_uid)
+                if aq is None:
+                    aq = asyncio.Queue()
+                    account_auto_join_queues[acc_uid] = aq
+                w = account_auto_join_workers.get(acc_uid)
+                if w is None or w.done():
+                    account_auto_join_workers[acc_uid] = asyncio.create_task(_run_account_auto_join_worker(acc_uid, aq))
+                aq.put_nowait(item)
             finally:
                 auto_join_queue.task_done()
-            await asyncio.sleep(2.2)
+        except asyncio.CancelledError:
+            break
         except Exception as e:
-            logger.error(f"Worker error in auto_join_worker: {e}")
+            logger.error(f"Worker error in auto_join dispatcher: {e}")
             await asyncio.sleep(2)
 
 # ==================== USERBOT EVENT REGISTRATION ====================
@@ -3534,14 +3765,15 @@ def attach_userbot_listeners(client: TelegramClient, account_uid: int):
         canon_chat_id = to_canonical_id(event.chat_id)
 
         for prof_key, profile in list(app_state["profiles"].items()):
-            if profile.get("active_account_id") != account_uid:
+            routing = get_profile_account_routing(profile, account_uid)
+            if not routing:
                 continue
 
-            active_canons = {to_canonical_id(sid) for sid in profile.get("source_ids", [])}
+            active_canons = {to_canonical_id(sid) for sid in routing.get("source_ids", [])}
             if canon_chat_id not in active_canons:
                 continue
 
-            s_titles = profile.get("source_titles", {})
+            s_titles = routing.get("source_titles", {})
             source_title = s_titles.get(str(event.chat_id), s_titles.get(str(canon_chat_id), "Source Group"))
 
             if profile.get("auto_forward_enabled", True) and is_eligible_media(event.message, profile):
@@ -3929,8 +4161,16 @@ async def _batch_forward_unrestricted(
         return bot_delivered, rej_msgs
     return 0, batch
 
-async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat_id: int, status_msg_id: int):
-    sync_state = get_active_sync(prof_key)
+async def run_multi_bulk_sync(
+    prof_key: str,
+    limit_count: int | None,
+    reply_chat_id: int,
+    status_msg_id: int,
+    acc_id: int | None = None,
+):
+    profile = get_profile(prof_key)
+    acc_id = acc_id if acc_id is not None else profile.get("active_account_id")
+    sync_state = get_active_sync(prof_key, acc_id)
     sync_state["running"] = True
     sync_state["should_stop"] = False
     sync_state["copied"] = 0
@@ -3939,10 +4179,11 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
     sync_state["msg_id"] = status_msg_id
     sync_state["task"] = asyncio.current_task()
 
-    profile = get_profile(prof_key)
-    source_ids = list(profile.get("source_ids", []))
-    target_ids = list(profile.get("target_ids", []))
-    acc_id = profile.get("active_account_id")
+    routing = get_profile_account_routing(profile, acc_id)
+    source_ids = list(routing["source_ids"]) if routing else list(profile.get("source_ids", []))
+    target_ids = list(routing["target_ids"]) if routing else list(profile.get("target_ids", []))
+    source_titles_map = dict(routing["source_titles"]) if routing else dict(profile.get("source_titles", {}))
+    acc_name = app_state.get("accounts", {}).get(str(acc_id), {}).get("name", str(acc_id)) if acc_id else "Account"
     src_client = user_clients.get(acc_id) if (acc_id and acc_id in user_clients) else None
 
     if not src_client:
@@ -4024,17 +4265,21 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
             return
         last_edit = now
         exp_txt = f" (মোট: ~<code>{cur_expected}</code>)" if cur_expected > 0 else ""
+        stop_cb = f"stop:{prof_key}:{acc_id}".encode("utf-8") if acc_id is not None else f"stop:{prof_key}".encode("utf-8")
+        if len(stop_cb) > 64:
+            stop_cb = f"stop:{prof_key}".encode("utf-8")
         try:
             await safe_edit_by_id(
                 reply_chat_id,
                 status_msg_id,
-                f"⚡ <b>মাল্টি-সিঙ্ক চলছে ({mode_label})...</b>\n\n"
+                f"⚡ <b>মাল্টি-সিঙ্ক চলছে ({mode_label})...</b>\n"
+                f"👤 <b>অ্যাকাউন্ট:</b> {h(acc_name)}\n\n"
                 f"📥 সোর্স: <code>{len(source_ids)}</code> টি | 📤 টার্গেট: <code>{len(target_ids)}</code> টি\n"
                 f"🎬 বর্তমান চ্যাট: <b>{h(current_title)}</b>{exp_txt}\n"
                 f"🔎 স্ক্যান: <code>{scanned}</code> | ✅ ফরোয়ার্ড: <code>{copied}</code> টি\n"
                 f"{_skip_summary_line()}\n\n"
                 f"🚀 <i>টার্বো পাইপলাইন সক্রিয়...</i>",
-                buttons=[[Button.inline("🛑 সিঙ্ক থামান (Stop)", f"stop:{prof_key}".encode())]]
+                buttons=[[Button.inline("🛑 সিঙ্ক থামান (Stop)", stop_cb)]]
             )
         except MessageNotModifiedError:
             pass
@@ -4073,7 +4318,7 @@ async def run_multi_bulk_sync(prof_key: str, limit_count: int | None, reply_chat
                     continue
 
                 src_canon = to_canonical_id(sid)
-                s_title = profile.get("source_titles", {}).get(str(sid), getattr(s_entity, "title", str(sid)))
+                s_title = source_titles_map.get(str(sid), profile.get("source_titles", {}).get(str(sid), getattr(s_entity, "title", str(sid))))
                 if getattr(s_entity, "noforwards", False):
                     restricted_source_chats.add(src_canon)
 
@@ -5944,6 +6189,16 @@ def get_main_menu_text(prof_key: str) -> str:
             "নিচের '📲 অ্যাকাউন্ট কানেক্ট করুন' বাটনে চাপ দিন।</i>\n"
         )
 
+    running_syncs = list_running_syncs_for_profile(prof_key)
+    sync_line = ""
+    if running_syncs:
+        sync_badges = []
+        for _sk, _sst in running_syncs[:4]:
+            _sa = _sst.get("acc_id")
+            _an = app_state.get("accounts", {}).get(str(_sa), {}).get("name", str(_sa)) if _sa else "সিঙ্ক"
+            sync_badges.append(f"{h(_an[:14])} ({_sst.get('copied', 0)}টি)")
+        sync_line = f"\n⚡ <b>সক্রিয় সিঙ্ক ({len(running_syncs)}টি):</b> " + ", ".join(sync_badges)
+
     return (
         f"🤖 <b>মাল্টি-ফরোয়ার্ডার কন্ট্রোল প্যানেল</b> 🚀\n\n"
         f"👤 <b>অ্যাকাউন্ট:</b> {get_account_badge(profile)}\n"
@@ -5953,21 +6208,23 @@ def get_main_menu_text(prof_key: str) -> str:
         f"📥 <b>ডাউনলোড-আপলোড:</b> {dlr_st} | 📏 <b>সাইজ:</b> {sz_txt}\n"
         f"🎛️ <b>ভিডিও ফিল্টার:</b> {h(flt_txt)}\n"
         f"📝 <b>ক্যাপশন:</b> {c_mode} | 📊 <b>মোট ফরোয়ার্ড:</b> <code>{f_count}</code> টি"
+        f"{sync_line}"
         f"{warn}\n"
         f"👇 <b>শুধুমাত্র নিচের বাটনে চাপুন:</b>"
     )
 
 def get_main_menu_buttons(prof_key: str, is_private: bool = True):
     profile = get_profile(prof_key)
-    sync_state = get_active_sync(prof_key)
-
-    if sync_state["running"]:
-        return [
-            [Button.inline(f"🛑 সিঙ্ক চলছে ({sync_state['copied']}টি কপি)... থামাতে চাপুন", f"stop:{prof_key}".encode())],
-            [Button.inline("🔄 প্রগ্রেস রিফ্রেশ", f"home:{prof_key}".encode())]
-        ]
-
     rows = []
+
+    running_syncs = list_running_syncs_for_profile(prof_key)
+    for _sk, _sst in running_syncs:
+        _sa = _sst.get("acc_id")
+        _an = app_state.get("accounts", {}).get(str(_sa), {}).get("name", str(_sa)) if _sa else "সিঙ্ক"
+        _stop_cb = f"stop:{prof_key}:{_sa}".encode("utf-8") if _sa is not None else f"stop:{prof_key}".encode("utf-8")
+        if len(_stop_cb) > 64:
+            _stop_cb = f"stop:{prof_key}".encode("utf-8")
+        rows.append([Button.inline(f"🛑 [{_an[:12]}] সিঙ্ক চলছে ({_sst.get('copied', 0)}টি) — থামান", _stop_cb)])
     acc_id = profile.get("active_account_id")
     if not acc_id or acc_id not in user_clients:
         if is_private:
@@ -8350,7 +8607,7 @@ async def complete_inbot_login(uid: int, state_data: dict, reply_target):
 
     prof_key = state_data.get("prof_key", str(uid))
     profile = get_profile(prof_key)
-    profile["active_account_id"] = new_uid
+    switch_profile_account(profile, new_uid)
     save_state()
 
     # Replace stale/dead client or keep fresh authenticated client live in user_clients pool
@@ -9836,10 +10093,11 @@ async def bot_callback_handler(event):
         _clear_pending_prompts(cb_uid)
         new_acc_id = _safe_int(parts[2] if len(parts) > 2 else None)
         if new_acc_id is not None and (new_acc_id in user_clients or str(new_acc_id) in app_state["accounts"]):
-            profile["active_account_id"] = new_acc_id
+            switch_profile_account(profile, new_acc_id)
             save_state()
             await event.answer("✅ অ্যাকাউন্ট পরিবর্তন করা হয়েছে!")
-            await scan_account_dialogs(new_acc_id, force_refresh=True)
+            need_scan = not bool(dialog_caches.get(new_acc_id, {}).get("list"))
+            await scan_account_dialogs(new_acc_id, force_refresh=need_scan)
             await safe_edit_message(event, get_main_menu_text(prof_key), buttons=get_main_menu_buttons(prof_key, is_private=event.is_private))
         else:
             await event.answer("❌ অ্যাকাউন্টটি খুঁজে পাওয়া যায়নি!", alert=True)
@@ -9974,7 +10232,8 @@ async def bot_callback_handler(event):
         return
 
     if cmd == "stop":
-        stopped, matched_key = trigger_sync_stop(prof_key, event.sender_id, event.chat_id)
+        target_acc_id = _safe_int(parts[2] if len(parts) > 2 else None)
+        stopped, matched_key = trigger_sync_stop(prof_key, event.sender_id, event.chat_id, target_acc_id=target_acc_id)
         if stopped:
             await event.answer("🛑 সিঙ্ক সাথে সাথে বন্ধ করা হচ্ছে...", alert=False)
             await safe_edit_message(
@@ -9988,10 +10247,11 @@ async def bot_callback_handler(event):
         return
 
     if cmd == "sync":
-        sync_state = get_active_sync(prof_key)
+        acc_id = profile.get("active_account_id")
+        sync_state = get_active_sync(prof_key, acc_id)
         existing_task = sync_state.get("task")
         if sync_state["running"] and existing_task and not existing_task.done():
-            await event.answer("⚠️ ইতিমধ্যেই একটি সিঙ্ক চলছে!", alert=True)
+            await event.answer("⚠️ এই অ্যাকাউন্টে ইতিমধ্যেই একটি সিঙ্ক চলছে!", alert=True)
             return
         try:
             limit_val = int(parts[2]) if len(parts) > 2 else 0
@@ -10008,15 +10268,20 @@ async def bot_callback_handler(event):
 
         await event.answer("🚀 সিঙ্ক শুরু হচ্ছে...")
         limit_desc = "সবগুলো (All)" if limit_count is None else f"{limit_count}টি"
+        acc_name = app_state.get("accounts", {}).get(str(acc_id), {}).get("name", str(acc_id)) if acc_id else "Account"
+        stop_cb = f"stop:{prof_key}:{acc_id}".encode("utf-8") if acc_id is not None else f"stop:{prof_key}".encode("utf-8")
+        if len(stop_cb) > 64:
+            stop_cb = f"stop:{prof_key}".encode("utf-8")
         status_msg = await safe_edit_message(
             event,
             f"🚀 <b>মাল্টি-সিঙ্ক শুরু হচ্ছে...</b>\n"
+            f"👤 <b>অ্যাকাউন্ট:</b> {h(acc_name)}\n"
             f"📥 সোর্স: <code>{len(profile['source_ids'])}</code> টি | 📤 টার্গেট: <code>{len(profile['target_ids'])}</code> টি\n"
             f"📊 লিমিট: <code>{limit_desc}</code> ভিডিও",
-            buttons=[[Button.inline("🛑 সিঙ্ক থামান (Stop)", f"stop:{prof_key}".encode())]]
+            buttons=[[Button.inline("🛑 সিঙ্ক থামান (Stop)", stop_cb)]]
         )
         msg_id = status_msg.id if status_msg else event.message_id
-        sync_state["task"] = asyncio.create_task(run_multi_bulk_sync(prof_key, limit_count, event.chat_id, msg_id))
+        sync_state["task"] = asyncio.create_task(run_multi_bulk_sync(prof_key, limit_count, event.chat_id, msg_id, acc_id=acc_id))
         return
 
 # ==================== BOT MESSAGE HANDLER (LOGIN, LINKS, MEDIA) ====================
